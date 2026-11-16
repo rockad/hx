@@ -52,9 +52,11 @@ impl TabRegistry {
         }
         let base = dirs::config_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"));
-        candidates.push(base.join("ax").join("ax.db"));
-        candidates.push(base.join("ax").join("tab_registry.db"));
-        candidates.push(base.join("agymux").join("agymux.db"));
+        if target.starts_with(&base) {
+            candidates.push(base.join("ax").join("ax.db"));
+            candidates.push(base.join("ax").join("tab_registry.db"));
+            candidates.push(base.join("agymux").join("agymux.db"));
+        }
         candidates
     }
 
@@ -154,8 +156,35 @@ impl TabRegistry {
                  updated_at INTEGER NOT NULL,
                  harness TEXT NOT NULL DEFAULT 'agy'
              );
-             CREATE INDEX IF NOT EXISTS idx_tab_bindings_conv ON tab_bindings(conversation_id);",
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_tab_bindings_conv ON tab_bindings(conversation_id);",
         )?;
+
+        // Migration check: ensure idx_tab_bindings_conv is UNIQUE in existing databases
+        let is_unique_idx: bool = conn
+            .query_row(
+                "SELECT \"unique\" FROM pragma_index_list('tab_bindings') WHERE name = 'idx_tab_bindings_conv'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|u| u == 1)
+            .unwrap_or(false);
+
+        if !is_unique_idx {
+            let _ = conn.execute("DROP INDEX IF EXISTS idx_tab_bindings_conv", []);
+            // Clean up any stale duplicate conversation_ids if present (keep newest updated_at)
+            let _ = conn.execute(
+                "DELETE FROM tab_bindings WHERE rowid NOT IN (
+                    SELECT rowid FROM (
+                        SELECT rowid, max(updated_at) FROM tab_bindings GROUP BY conversation_id
+                    )
+                )",
+                [],
+            );
+            let _ = conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_tab_bindings_conv ON tab_bindings(conversation_id)",
+                [],
+            );
+        }
 
         // Migration check for harness column in existing databases
         let has_harness: bool = conn
@@ -229,6 +258,17 @@ impl TabRegistry {
         Ok(())
     }
 
+    pub fn bind_full_atomic(
+        &mut self,
+        window_id: &str,
+        conv_id: &str,
+        project: Option<&str>,
+        title: Option<&str>,
+        harness: Option<crate::core::AgentHarness>,
+    ) -> Result<()> {
+        self.bind_full(window_id, conv_id, project, title, harness)
+    }
+
     pub fn get_harness(&self, window_id: &str) -> Option<crate::core::AgentHarness> {
         let val: String = self
             .conn
@@ -249,6 +289,14 @@ impl TabRegistry {
         self.conn.execute(
             "UPDATE tab_bindings SET harness = ?1 WHERE window_id = ?2",
             params![harness.as_str(), window_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_title(&mut self, window_id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tab_bindings SET title = ?1 WHERE window_id = ?2",
+            params![title, window_id],
         )?;
         Ok(())
     }
@@ -289,6 +337,17 @@ impl TabRegistry {
             .ok()
     }
 
+    pub fn get_title(&self, window_id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT title FROM tab_bindings WHERE window_id = ?1 LIMIT 1",
+                params![window_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+    }
+
     pub fn prune(&mut self, live_ids: &[String]) -> Result<()> {
         if live_ids.is_empty() {
             self.conn.execute("DELETE FROM tab_bindings", [])?;
@@ -313,6 +372,31 @@ impl TabRegistry {
         Ok(())
     }
 
+    pub fn prune_dead_windows(&mut self, active_windows: &[String]) -> Result<usize> {
+        if active_windows.is_empty() {
+            return Ok(0);
+        }
+
+        let placeholders = active_windows
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let sql = format!(
+            "DELETE FROM tab_bindings WHERE window_id NOT IN ({})",
+            placeholders
+        );
+        let params: Vec<&dyn rusqlite::ToSql> = active_windows
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+
+        let count = self.conn.execute(&sql, params.as_slice())?;
+        Ok(count)
+    }
+
     // Static convenience helpers for callers that don't maintain a long-lived instance
     pub fn bind_static(window_id: &str, conv_id: &str) -> Result<()> {
         let mut reg = Self::open()?;
@@ -328,6 +412,28 @@ impl TabRegistry {
         reg.bind_with_harness(window_id, conv_id, harness)
     }
 
+    pub fn bind_full_static(
+        window_id: &str,
+        conv_id: &str,
+        project: Option<&str>,
+        title: Option<&str>,
+        harness: Option<crate::core::AgentHarness>,
+    ) -> Result<()> {
+        let mut reg = Self::open()?;
+        reg.bind_full(window_id, conv_id, project, title, harness)
+    }
+
+    pub fn bind_full_atomic_static(
+        window_id: &str,
+        conv_id: &str,
+        project: Option<&str>,
+        title: Option<&str>,
+        harness: Option<crate::core::AgentHarness>,
+    ) -> Result<()> {
+        let mut reg = Self::open()?;
+        reg.bind_full(window_id, conv_id, project, title, harness)
+    }
+
     pub fn get_harness_static(window_id: &str) -> Option<crate::core::AgentHarness> {
         Self::open().ok()?.get_harness(window_id)
     }
@@ -335,6 +441,15 @@ impl TabRegistry {
     pub fn set_harness_static(window_id: &str, harness: crate::core::AgentHarness) -> Result<()> {
         let mut reg = Self::open()?;
         reg.set_harness(window_id, harness)
+    }
+
+    pub fn set_title_static(window_id: &str, title: &str) -> Result<()> {
+        let mut reg = Self::open()?;
+        reg.set_title(window_id, title)
+    }
+
+    pub fn get_title_static(window_id: &str) -> Option<String> {
+        Self::open().ok()?.get_title(window_id)
     }
 
     pub fn unbind_window_static(window_id: &str) -> Result<()> {
@@ -359,6 +474,11 @@ impl TabRegistry {
         let mut reg = Self::open()?;
         reg.prune(live_ids)
     }
+
+    pub fn prune_dead_windows_static(active_windows: &[String]) -> Result<usize> {
+        let mut reg = Self::open()?;
+        reg.prune_dead_windows(active_windows)
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +489,7 @@ mod tests {
 
     struct TempDbGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
+        prev_hx: Option<String>,
         prev_ax: Option<String>,
         prev_agymux: Option<String>,
         path: PathBuf,
@@ -376,19 +497,22 @@ mod tests {
 
     impl TempDbGuard {
         fn new(name: &str) -> Self {
-            let lock = DB_TEST_MUTEX.lock().unwrap();
+            let lock = DB_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let temp_dir = std::env::temp_dir().join(format!("ax-test-db-{}", nanos));
             let path = temp_dir.join(name);
+            let prev_hx = std::env::var("HX_TAB_REGISTRY_DB").ok();
             let prev_ax = std::env::var("AX_TAB_REGISTRY_DB").ok();
             let prev_agymux = std::env::var("AGYMUX_TAB_REGISTRY_DB").ok();
+            std::env::set_var("HX_TAB_REGISTRY_DB", path.to_str().unwrap());
             std::env::set_var("AX_TAB_REGISTRY_DB", path.to_str().unwrap());
             std::env::set_var("AGYMUX_TAB_REGISTRY_DB", path.to_str().unwrap());
             Self {
                 _lock: lock,
+                prev_hx,
                 prev_ax,
                 prev_agymux,
                 path,
@@ -398,6 +522,11 @@ mod tests {
 
     impl Drop for TempDbGuard {
         fn drop(&mut self) {
+            if let Some(ref p) = self.prev_hx {
+                std::env::set_var("HX_TAB_REGISTRY_DB", p);
+            } else {
+                std::env::remove_var("HX_TAB_REGISTRY_DB");
+            }
             if let Some(ref p) = self.prev_ax {
                 std::env::set_var("AX_TAB_REGISTRY_DB", p);
             } else {
@@ -496,7 +625,7 @@ mod tests {
 
     #[test]
     fn test_tab_registry_path_migration() {
-        let lock = DB_TEST_MUTEX.lock().unwrap();
+        let lock = DB_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -580,5 +709,91 @@ mod tests {
             TabRegistry::get_harness_static("@3"),
             Some(crate::core::AgentHarness::ClaudeCode)
         );
+    }
+
+    #[test]
+    fn test_tab_registry_recycled_window_overwrites_old_conversation() {
+        let _guard = TempDbGuard::new("test-recycle.db");
+        let mut reg = TabRegistry::open().expect("open SQLite DB");
+
+        // Window @0 is initially bound to conv-1
+        reg.bind("@0", "conv-1").unwrap();
+        assert_eq!(reg.get_window_for_conv("conv-1"), Some("@0".to_string()));
+        assert_eq!(reg.get_conv_for_window("@0"), Some("conv-1".to_string()));
+
+        // Window @1 is bound to conv-2
+        reg.bind("@1", "conv-2").unwrap();
+        assert_eq!(reg.get_window_for_conv("conv-2"), Some("@1".to_string()));
+        assert_eq!(reg.get_conv_for_window("@1"), Some("conv-2".to_string()));
+
+        // Window @0 is recycled and bound to a new conversation conv-3
+        // Should immediately overwrite conv-1 without error
+        reg.bind("@0", "conv-3").unwrap();
+        assert_eq!(reg.get_window_for_conv("conv-1"), None);
+        assert_eq!(reg.get_window_for_conv("conv-3"), Some("@0".to_string()));
+        assert_eq!(reg.get_conv_for_window("@0"), Some("conv-3".to_string()));
+
+        // Now rebind conv-2 (currently on @1) to recycled window @0
+        // This evicts conv-2 from @1 and overwrites conv-3 on @0
+        reg.bind("@0", "conv-2").unwrap();
+        assert_eq!(reg.get_window_for_conv("conv-3"), None);
+        assert_eq!(reg.get_window_for_conv("conv-2"), Some("@0".to_string()));
+        assert_eq!(reg.get_conv_for_window("@0"), Some("conv-2".to_string()));
+        assert_eq!(reg.get_conv_for_window("@1"), None);
+    }
+
+    #[test]
+    fn test_tab_registry_prune_dead_windows() {
+        let _guard = TempDbGuard::new("test-prune-dead.db");
+        let mut reg = TabRegistry::open().expect("open SQLite DB");
+
+        reg.bind("@0", "conv-0").unwrap();
+        reg.bind("@1", "conv-1").unwrap();
+        reg.bind("@2", "conv-2").unwrap();
+
+        // When active_windows is empty, prune_dead_windows must not wipe the table, returns Ok(0)
+        let deleted = reg.prune_dead_windows(&[]).unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(reg.get_conv_for_window("@0"), Some("conv-0".to_string()));
+        assert_eq!(reg.get_conv_for_window("@1"), Some("conv-1".to_string()));
+        assert_eq!(reg.get_conv_for_window("@2"), Some("conv-2".to_string()));
+
+        // When active_windows has only @1, @0 and @2 are pruned (2 rows deleted)
+        let active = vec!["@1".to_string()];
+        let deleted = reg.prune_dead_windows(&active).unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(reg.get_conv_for_window("@0"), None);
+        assert_eq!(reg.get_conv_for_window("@1"), Some("conv-1".to_string()));
+        assert_eq!(reg.get_conv_for_window("@2"), None);
+
+        // Test static wrapper
+        reg.bind("@3", "conv-3").unwrap();
+        let active = vec!["@1".to_string()];
+        let deleted = TabRegistry::prune_dead_windows_static(&active).unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(reg.get_conv_for_window("@3"), None);
+    }
+
+    #[test]
+    fn test_tab_registry_unique_conversation_index() {
+        let _guard = TempDbGuard::new("test-unique-conv.db");
+        let mut reg = TabRegistry::open().expect("open SQLite DB");
+
+        reg.bind("@0", "conv-unique").unwrap();
+
+        // Direct raw insert with duplicate conversation_id must fail unique constraint
+        let res = reg.conn.execute(
+            "INSERT INTO tab_bindings (window_id, conversation_id, updated_at, harness) VALUES ('@1', 'conv-unique', 12345, 'agy')",
+            [],
+        );
+        assert!(res.is_err());
+
+        // But reg.bind evicts old mapping and succeeds
+        reg.bind("@1", "conv-unique").unwrap();
+        assert_eq!(
+            reg.get_window_for_conv("conv-unique"),
+            Some("@1".to_string())
+        );
+        assert_eq!(reg.get_conv_for_window("@0"), None);
     }
 }

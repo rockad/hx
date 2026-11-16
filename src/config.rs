@@ -254,10 +254,24 @@ pub struct KeybindingsConfig {
     pub bilingual_cyrillic: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TmuxConfig {
     #[serde(default)]
     pub isolated_socket: bool,
+    #[serde(default = "default_true")]
+    pub truecolor: bool,
+    #[serde(default)]
+    pub terminal_overrides: Vec<String>,
+}
+
+impl Default for TmuxConfig {
+    fn default() -> Self {
+        Self {
+            isolated_socket: false,
+            truecolor: default_true(),
+            terminal_overrides: Vec::new(),
+        }
+    }
 }
 
 fn default_projects_dir() -> String {
@@ -571,6 +585,8 @@ mod tests {
         assert_eq!(config.keybindings.prefix, "C-Space");
         assert!(config.keybindings.bilingual_cyrillic);
         assert!(!config.tmux.isolated_socket);
+        assert!(config.tmux.truecolor);
+        assert!(config.tmux.terminal_overrides.is_empty());
     }
 
     #[test]
@@ -860,6 +876,42 @@ max_history = 20
         let config: Config = toml::from_str(toml_str).expect("session toml parses");
         assert_eq!(config.session.restore_mode, SessionRestoreMode::Restore);
         assert_eq!(config.session.max_history, 20);
+    }
+
+    #[test]
+    fn test_tmux_config_defaults() {
+        let tmux = TmuxConfig::default();
+        assert!(!tmux.isolated_socket);
+        assert!(tmux.truecolor);
+        assert!(tmux.terminal_overrides.is_empty());
+
+        let default_config = Config::default();
+        assert!(!default_config.tmux.isolated_socket);
+        assert!(default_config.tmux.truecolor);
+        assert!(default_config.tmux.terminal_overrides.is_empty());
+    }
+
+    #[test]
+    fn test_tmux_config_deserialize_truecolor_false() {
+        let toml_str = r#"
+[tmux]
+truecolor = false
+"#;
+        let config: Config = toml::from_str(toml_str).expect("tmux truecolor false toml parses");
+        assert!(!config.tmux.truecolor);
+        assert!(!config.tmux.isolated_socket);
+        assert!(config.tmux.terminal_overrides.is_empty());
+    }
+
+    #[test]
+    fn test_tmux_config_deserialize_terminal_overrides() {
+        let toml_str = r#"
+[tmux]
+terminal_overrides = [",xterm*:XT"]
+"#;
+        let config: Config = toml::from_str(toml_str).expect("tmux terminal_overrides toml parses");
+        assert!(config.tmux.truecolor);
+        assert_eq!(config.tmux.terminal_overrides, vec![",xterm*:XT"]);
     }
 
     #[test]

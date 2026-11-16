@@ -213,7 +213,7 @@ pub fn run() -> Result<()> {
 
             if std::env::var("TMUX").is_ok() {
                 tmux::TmuxDriver::new_window(Some(&tab_name), Some(&run_args))?;
-                let _ = crate::core::save_session_layout(&project);
+                let _ = crate::core::save_session_layout_explicit(&project);
             } else {
                 if !tmux::TmuxDriver::session_exists(&session_name) {
                     tmux::TmuxDriver::ensure_session(
@@ -237,7 +237,7 @@ pub fn run() -> Result<()> {
                         ])
                         .status();
                 }
-                let _ = crate::core::save_session_layout(&project);
+                let _ = crate::core::save_session_layout_explicit(&project);
                 tmux::TmuxDriver::attach_session(&session_name)?;
             }
         }
@@ -2035,6 +2035,7 @@ pub fn run_session_ls(project_filter: Option<&str>) -> Result<()> {
 }
 
 /// Check if a workspace URI list matches the current tmux pane path
+#[allow(dead_code)]
 fn check_workspace_matches(raw_ws: &str, pane_path: &str) -> bool {
     let clean_pane = pane_path.trim().trim_end_matches('/');
     if clean_pane.is_empty() {
@@ -2072,6 +2073,57 @@ fn check_workspace_matches(raw_ws: &str, pane_path: &str) -> bool {
         || clean_p.starts_with(&format!("{}/", clean_pane))
 }
 
+/// Derive a clean tab title from the first prompt line
+pub fn derive_title_from_prompt(raw: &str) -> String {
+    let cleaned = crate::core::transcript::TranscriptParser::clean_user_prompt(raw);
+    let first_line = cleaned
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+
+    let stripped = first_line
+        .trim_start_matches('#')
+        .trim_start_matches('>')
+        .trim_start_matches(['-', '*', '+', '`', ' '])
+        .trim_end_matches('`')
+        .replace('`', "")
+        .trim()
+        .to_string();
+
+    let sanitized = sanitize_title(&stripped);
+    let truncated: String = sanitized.chars().take(28).collect();
+    let res = truncated.trim_end().to_string();
+    if res.is_empty() || res == "agy" {
+        "new".to_string()
+    } else {
+        res
+    }
+}
+
+/// Parse `/rename <title>` or `/title <title>` commands from user prompt
+pub fn parse_rename_command(prompt: &str) -> Option<&str> {
+    let trimmed = prompt.trim();
+    let rest_opt = trimmed
+        .strip_prefix("/rename")
+        .or_else(|| trimmed.strip_prefix("/title"));
+
+    rest_opt.and_then(|rest| {
+        if rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
+            let title_cand = rest
+                .trim_start_matches(|c: char| c.is_whitespace() || c == ':')
+                .trim();
+            if !title_cand.is_empty() {
+                Some(title_cand)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    })
+}
+
 /// Lifecycle hook invoked by Antigravity or harnesses on turn events to synchronize tab titles and running status
 pub fn run_hook(_running: Option<&str>, _start: bool) -> Result<()> {
     use std::io::{IsTerminal, Read};
@@ -2081,372 +2133,303 @@ pub fn run_hook(_running: Option<&str>, _start: bool) -> Result<()> {
         let _ = std::io::stdin().read_to_string(&mut input);
     }
 
-    let mut resolved_win: Option<String> = None;
-    let mut resolved_clean_title: Option<String> = None;
+    run_hook_core(&input, _running, _start, None)
+}
 
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&input) {
-        let conv_id = val
-            .get("conversationId")
+/// Core hook execution accepting input string directly
+pub fn run_hook_input(input: &str, _running: Option<&str>, _start: bool) -> Result<()> {
+    run_hook_core(input, _running, _start, None)
+}
+
+/// Core hook execution accepting input string and optional target pane or window override
+pub fn run_hook_core(
+    input: &str,
+    _running: Option<&str>,
+    _start: bool,
+    target_pane_or_win: Option<&str>,
+) -> Result<()> {
+    let parsed_val: Option<serde_json::Value> = serde_json::from_str(input).ok();
+
+    let conv_id = parsed_val.as_ref().and_then(|val| {
+        val.get("conversationId")
             .or_else(|| val.get("conversation_id"))
-            .or_else(|| val.get("session_id"))
             .or_else(|| val.get("sessionId"))
-            .and_then(|v| v.as_str());
+            .or_else(|| val.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
-        if let Some(cid) = conv_id {
-            // Strategy 1: Check list-windows for matching @conversation_id (Live Tmux Options)
-            if let Ok(out) = Command::new("tmux")
-                .args(["list-windows", "-F", "#{window_id}:#{@conversation_id}"])
+    let prompt = parsed_val.as_ref().and_then(|val| {
+        val.get("prompt")
+            .or_else(|| val.get("userPrompt"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let hook_event_name = parsed_val
+        .as_ref()
+        .and_then(|val| {
+            val.get("hookEventName")
+                .or_else(|| val.get("event"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or_default()
+        .to_string();
+
+    // Target window resolution:
+    // 0. Explicit target pane or window override (if provided)
+    let mut resolved_win: Option<String> = None;
+    if let Some(target) = target_pane_or_win {
+        if target != "__fallback__" {
+            resolved_win = Command::new("tmux")
+                .args(["display-message", "-p", "-t", target, "#{window_id}"])
                 .output()
-            {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    for line in stdout.lines() {
-                        let parts: Vec<&str> = line.splitn(2, ':').collect();
-                        if parts.len() == 2 {
-                            let win_id = parts[0].trim();
-                            let win_cid = parts[1].trim();
-                            if win_cid == cid {
-                                resolved_win = Some(win_id.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Strategy 2: Check TabRegistry cross-reference map
-            if resolved_win.is_none() {
-                if let Some(reg_win) = crate::core::TabRegistry::get_window_for_conv_static(cid) {
-                    // Verify this window actually exists in tmux
-                    let exists = Command::new("tmux")
-                        .args(["display-message", "-p", "-t", &reg_win, "#{window_id}"])
-                        .output()
-                        .ok()
-                        .and_then(|o| {
-                            if o.status.success() {
-                                String::from_utf8(o.stdout).ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .map(|s| s.trim() == reg_win)
-                        .unwrap_or(false);
-
-                    if exists {
-                        // Check if that window's current @conversation_id is set to something else
-                        let current_cid = Command::new("tmux")
-                            .args([
-                                "display-message",
-                                "-p",
-                                "-t",
-                                &reg_win,
-                                "#{@conversation_id}",
-                            ])
-                            .output()
-                            .ok()
-                            .and_then(|o| {
-                                if o.status.success() {
-                                    String::from_utf8(o.stdout).ok()
-                                } else {
-                                    None
-                                }
-                            })
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
-
-                        if !current_cid.is_empty() && current_cid != cid {
-                            let _ = crate::core::TabRegistry::unbind_window_static(&reg_win);
-                        } else {
-                            resolved_win = Some(reg_win);
-                        }
+                .ok()
+                .and_then(|o| {
+                    if o.status.success() {
+                        String::from_utf8(o.stdout).ok()
                     } else {
-                        let _ = crate::core::TabRegistry::unbind_window_static(&reg_win);
+                        None
                     }
-                }
-            }
-
-            let db = db_path();
-            if db.exists() {
-                if let Ok(conn) = rusqlite::Connection::open(&db) {
-                    type HookSummaryRow =
-                        (Option<String>, Option<String>, Option<i64>, Option<String>);
-                    let summary_res: rusqlite::Result<HookSummaryRow> = conn.query_row(
-                        "SELECT title, parent_conversation_id, nesting_depth, workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-                        [cid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    );
-
-                    let summary = match summary_res {
-                        Ok(s) => Some(s),
-                        Err(_) => conn
-                            .query_row(
-                                "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-                                [cid],
-                                |r| Ok((r.get(0)?, None::<String>, None::<i64>, None::<String>)),
-                            )
-                            .ok(),
-                    };
-
-                    if let Some((title_opt, parent_id_opt, depth_opt, ws_uris_opt)) = summary {
-                        // Filter out subagents: child/nested conversations must never hijack parent tab titles
-                        let is_subagent = parent_id_opt
-                            .as_deref()
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false)
-                            || depth_opt.unwrap_or(0) > 0;
-
-                        if is_subagent {
-                            println!("{{}}");
-                            return Ok(());
-                        }
-
-                        if let Some(t) = title_opt {
-                            if !t.trim().is_empty() {
-                                resolved_clean_title = Some(sanitize_title(&t));
-                            }
-                        }
-
-                        // Strategy 3: Safe TMUX_PANE fallback
-                        if resolved_win.is_none() {
-                            if let Ok(pane_id) = std::env::var("TMUX_PANE") {
-                                if !pane_id.trim().is_empty() {
-                                    let w_id_opt = Command::new("tmux")
-                                        .args([
-                                            "display-message",
-                                            "-p",
-                                            "-t",
-                                            &pane_id,
-                                            "#{window_id}",
-                                        ])
-                                        .output()
-                                        .ok()
-                                        .and_then(|o| {
-                                            if o.status.success() {
-                                                String::from_utf8(o.stdout).ok()
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty());
-
-                                    if let Some(w_id) = w_id_opt {
-                                        let win_cid = Command::new("tmux")
-                                            .args([
-                                                "display-message",
-                                                "-p",
-                                                "-t",
-                                                &w_id,
-                                                "#{@conversation_id}",
-                                            ])
-                                            .output()
-                                            .ok()
-                                            .and_then(|o| {
-                                                if o.status.success() {
-                                                    String::from_utf8(o.stdout).ok()
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .map(|s| s.trim().to_string())
-                                            .unwrap_or_default();
-
-                                        let cid_conflicts = !win_cid.is_empty() && win_cid != cid;
-                                        let reg_cid =
-                                            crate::core::TabRegistry::get_conv_for_window_static(
-                                                &w_id,
-                                            )
-                                            .unwrap_or_default();
-                                        let reg_conflicts = !reg_cid.is_empty() && reg_cid != cid;
-
-                                        if !cid_conflicts && !reg_conflicts {
-                                            let mut workspace_matches = true;
-                                            if let Some(ref ws_str) = ws_uris_opt {
-                                                let trimmed = ws_str.trim();
-                                                if !trimmed.is_empty()
-                                                    && trimmed != "[]"
-                                                    && trimmed != "null"
-                                                {
-                                                    let pane_path = Command::new("tmux")
-                                                        .args([
-                                                            "display-message",
-                                                            "-p",
-                                                            "-t",
-                                                            &pane_id,
-                                                            "#{pane_current_path}",
-                                                        ])
-                                                        .output()
-                                                        .ok()
-                                                        .and_then(|o| {
-                                                            if o.status.success() {
-                                                                String::from_utf8(o.stdout).ok()
-                                                            } else {
-                                                                None
-                                                            }
-                                                        })
-                                                        .map(|s| s.trim().to_string())
-                                                        .unwrap_or_default();
-
-                                                    if !pane_path.is_empty() {
-                                                        workspace_matches = check_workspace_matches(
-                                                            trimmed, &pane_path,
-                                                        );
-                                                    }
-                                                }
-                                            }
-
-                                            if workspace_matches {
-                                                resolved_win = Some(w_id);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    } else if let Ok(pane_id) = std::env::var("TMUX_PANE") {
+        let trimmed_pane = pane_id.trim();
+        if !trimmed_pane.is_empty() {
+            resolved_win = Command::new("tmux")
+                .args(["display-message", "-p", "-t", trimmed_pane, "#{window_id}"])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    if o.status.success() {
+                        String::from_utf8(o.stdout).ok()
+                    } else {
+                        None
                     }
-                }
-            }
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
 
-            if let Some(ref target_win) = resolved_win {
-                let _ = crate::core::TabRegistry::bind_static(target_win, cid);
-                let _ = tmux::TmuxDriver::set_window_option(target_win, "@conversation_id", cid);
+    // Fallback: From TabRegistry::get_window_for_conv_static(&cid)
+    if resolved_win.is_none() {
+        if let Some(ref cid) = conv_id {
+            if let Some(reg_win) = crate::core::TabRegistry::get_window_for_conv_static(cid) {
+                let exists = Command::new("tmux")
+                    .args(["display-message", "-p", "-t", &reg_win, "#{window_id}"])
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        if o.status.success() {
+                            String::from_utf8(o.stdout).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|s| s.trim() == reg_win)
+                    .unwrap_or(false);
+
+                if exists {
+                    resolved_win = Some(reg_win);
+                }
             }
         }
     }
 
-    // Determine effective target window
-    let target_win_opt = resolved_win.or_else(|| {
-        std::env::var("TMUX_PANE")
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-            .and_then(|pane| {
-                Command::new("tmux")
-                    .args(["display-message", "-p", "-t", &pane, "#{window_id}"])
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        if o.status.success() {
-                            String::from_utf8(o.stdout).ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                Command::new("tmux")
-                    .args(["display-message", "-p", "#{window_id}"])
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        if o.status.success() {
-                            String::from_utf8(o.stdout).ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-    });
-
-    if let Some(target_win) = target_win_opt {
-        // Clear any legacy @running flags if present
-        let _ = tmux::TmuxDriver::set_window_option(&target_win, "@running", "0");
-        let _ = tmux::TmuxDriver::set_window_option(&target_win, "@claude_running", "0");
-        let _ = tmux::TmuxDriver::set_window_option(&target_win, "@agy_running", "0");
-
-        // Check if target window is currently active; set @alert only for background tabs
-        let is_active = Command::new("tmux")
-            .args([
-                "display-message",
-                "-p",
-                "-t",
-                &target_win,
-                "#{window_active}",
-            ])
+    if let Some(win) = resolved_win {
+        // Query live active windows from tmux, and call TabRegistry::prune_dead_windows_static to evict dead window rows
+        let live_windows: Vec<String> = Command::new("tmux")
+            .args(["list-windows", "-a", "-F", "#{window_id}"])
             .output()
             .ok()
             .and_then(|o| {
                 if o.status.success() {
-                    Some(String::from_utf8_lossy(&o.stdout).trim() == "1")
+                    String::from_utf8(o.stdout).ok()
                 } else {
                     None
                 }
             })
-            .unwrap_or(false);
+            .map(|s| {
+                s.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        if !is_active {
-            let _ = tmux::TmuxDriver::set_window_option(&target_win, "@alert", "1");
-        } else {
-            let _ = tmux::TmuxDriver::set_window_option(&target_win, "@alert", "0");
+        if !live_windows.is_empty() {
+            let _ = crate::core::TabRegistry::prune_dead_windows_static(&live_windows);
         }
 
-        if let Some(clean) = resolved_clean_title {
-            let user_renamed = Command::new("tmux")
+        // Set @conversation_id option on window and pane via tmux
+        if let Some(ref cid) = conv_id {
+            let _ = tmux::TmuxDriver::set_window_option(&win, "@conversation_id", cid);
+            if let Ok(pane_id) = std::env::var("TMUX_PANE") {
+                let trimmed_pane = pane_id.trim();
+                if !trimmed_pane.is_empty() {
+                    let _ = Command::new("tmux")
+                        .args([
+                            "set-option",
+                            "-p",
+                            "-t",
+                            trimmed_pane,
+                            "@conversation_id",
+                            cid,
+                        ])
+                        .status();
+                }
+            }
+        }
+
+        // Read current window name from tmux
+        let win_name = Command::new("tmux")
+            .args(["display-message", "-p", "-t", &win, "#{window_name}"])
+            .output()
+            .ok()
+            .and_then(|o| {
+                if o.status.success() {
+                    String::from_utf8(o.stdout).ok()
+                } else {
+                    None
+                }
+            })
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let project = Command::new("tmux")
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                &win,
+                "#{?#{@hx_project},#{@hx_project},#{@ax_project}}",
+            ])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+
+        let harness = crate::core::TabRegistry::get_harness_static(&win).unwrap_or_else(|| {
+            let h_str = Command::new("tmux")
                 .args([
                     "display-message",
                     "-p",
                     "-t",
-                    &target_win,
-                    "#{@user_renamed}",
+                    &win,
+                    "#{?#{@harness},#{@harness},#{pane_current_command}}",
                 ])
                 .output()
                 .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout).ok()
-                    } else {
-                        None
-                    }
-                })
-                .map(|s| s.trim().to_string())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
                 .unwrap_or_default();
-
-            if user_renamed != "1" {
-                let _ = tmux::TmuxDriver::rename_window(&target_win, &clean);
-            }
-        }
-    }
-
-    // Auto-save session layout snapshot
-    let active_proj = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "#{?#{@hx_project},#{@hx_project},#{@ax_project}}",
-        ])
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            Command::new("tmux")
-                .args(["display-message", "-p", "#{session_name}"])
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout).ok()
-                    } else {
-                        None
-                    }
-                })
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.strip_prefix("agy-").unwrap_or(&s).to_string())
+            crate::core::AgentHarness::from_str_loose(h_str.trim())
         });
 
-    if let Some(ref p) = active_proj {
-        let _ = crate::core::save_session_layout(p);
+        let effective_cid = conv_id.or_else(|| {
+            Command::new("tmux")
+                .args(["display-message", "-p", "-t", &win, "#{@conversation_id}"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+        let rename_match = prompt.as_deref().and_then(parse_rename_command);
+
+        let user_renamed = Command::new("tmux")
+            .args(["display-message", "-p", "-t", &win, "#{@user_renamed}"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let is_new_tab =
+            win_name.is_empty() || win_name == "+ new" || win_name == "+new" || win_name == "new";
+
+        if let Some(new_title) = rename_match {
+            // Case a: Prompt matches ^/(?:rename|title)\s+(.+)
+            let clean = sanitize_title(new_title);
+            let _ = tmux::TmuxDriver::rename_window(&win, &clean);
+            if let Some(ref cid) = effective_cid {
+                let _ = crate::core::TabRegistry::bind_full_atomic_static(
+                    &win,
+                    cid,
+                    Some(&project),
+                    Some(&clean),
+                    Some(harness),
+                );
+            }
+            let _ = tmux::TmuxDriver::set_window_option(&win, "@user_renamed", "1");
+            println!("{{}}");
+            return Ok(());
+        } else if is_new_tab && user_renamed != "1" && prompt.is_some() {
+            // Case b: Current window name is `+ new` (or uninitialized/empty) and a prompt is present
+            let derived = derive_title_from_prompt(prompt.as_deref().unwrap_or(""));
+            let _ = tmux::TmuxDriver::rename_window(&win, &derived);
+            if let Some(ref cid) = effective_cid {
+                let _ = crate::core::TabRegistry::bind_full_atomic_static(
+                    &win,
+                    cid,
+                    Some(&project),
+                    Some(&derived),
+                    Some(harness),
+                );
+            }
+        } else {
+            // Case c: Otherwise (subsequent prompt or turn Stop)
+            if let Some(ref cid) = effective_cid {
+                let _ = crate::core::TabRegistry::bind_full_atomic_static(
+                    &win,
+                    cid,
+                    Some(&project),
+                    None,
+                    Some(harness),
+                );
+            }
+
+            let is_stop = hook_event_name.eq_ignore_ascii_case("stop")
+                || _running == Some("0")
+                || (!_start && _running.is_none() && hook_event_name.is_empty());
+
+            if is_stop {
+                let is_active = Command::new("tmux")
+                    .args(["display-message", "-p", "-t", &win, "#{window_active}"])
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        if o.status.success() {
+                            Some(String::from_utf8_lossy(&o.stdout).trim() == "1")
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
+
+                if !is_active {
+                    let _ = tmux::TmuxDriver::set_window_option(&win, "@alert", "1");
+                } else {
+                    let _ = tmux::TmuxDriver::set_window_option(&win, "@alert", "0");
+                }
+            }
+        }
+
+        // Clear legacy @running flags
+        let _ = tmux::TmuxDriver::set_window_option(&win, "@running", "0");
+        let _ = tmux::TmuxDriver::set_window_option(&win, "@claude_running", "0");
+        let _ = tmux::TmuxDriver::set_window_option(&win, "@agy_running", "0");
+
+        if !project.is_empty() {
+            let _ = crate::core::save_session_layout(&project);
+        }
     }
 
     println!("{{}}");
@@ -2500,8 +2483,26 @@ pub fn run_close_window(target: Option<&str>) -> Result<()> {
         .unwrap_or(1);
 
     if total_windows > 1 {
+        let proj = Command::new("tmux")
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                &target_win,
+                "#{?#{@hx_project},#{@hx_project},#{?#{@ax_project},#{@ax_project},#{session_name}}}",
+            ])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("agy-").unwrap_or(&s).to_string());
+
         let _ = tmux::TmuxDriver::kill_window(&target_win);
         let _ = crate::core::TabRegistry::unbind_window_static(&target_win);
+        if let Some(ref p) = proj {
+            let _ = crate::core::save_session_layout_explicit(p);
+        }
     } else {
         let _ = Command::new("tmux")
             .args([
@@ -2561,55 +2562,46 @@ pub fn run_rename(title: Option<String>, target: Option<String>, project: &str) 
     set_opt_cmd.args(["@user_renamed", "1"]);
     let _ = set_opt_cmd.status();
 
-    // 2. Query target window/pane info: window_id, pane_id, @conversation_id, @harness
+    // 2. Query target window info: window_id
     let mut disp_cmd = Command::new("tmux");
     disp_cmd.args(["display-message", "-p"]);
     if let Some(t) = target_opt {
         disp_cmd.args(["-t", t]);
     }
-    disp_cmd.arg("#{window_id}|#{pane_id}|#{@conversation_id}|#{?#{@harness},#{@harness},#{pane_current_command}}");
-    let disp_out = disp_cmd
+    disp_cmd.arg("#{window_id}");
+    let window_id = disp_cmd
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let parts: Vec<&str> = disp_out.trim().split('|').collect();
-    let window_id = parts.first().copied().unwrap_or("").trim().to_string();
-    let _pane_id = parts.get(1).copied().unwrap_or("").trim().to_string();
-    let conv_id = parts.get(2).copied().unwrap_or("").trim().to_string();
-    let harness_str = parts.get(3).copied().unwrap_or("").trim().to_string();
 
-    let harness = crate::core::AgentHarness::from_str_loose(&harness_str);
-
-    // 3. Sync to backing harness conversation store if conversation_id is present
-    if !conv_id.is_empty() {
-        if let Err(e) =
-            crate::core::harness::sync_conversation_title(&harness, &conv_id, &effective_title)
-        {
-            eprintln!(
-                "Warning: failed to synchronize title to backing harness: {}",
-                e
-            );
-        }
-    }
-
-    // 4. Update TabRegistry if window_id is known
+    // 3. Update TabRegistry title in hx.db if window_id is known
     if !window_id.is_empty() {
         if let Ok(mut reg) = crate::core::TabRegistry::open() {
-            let _ = reg.bind_full(
-                &window_id,
-                &conv_id,
-                Some(project),
-                Some(&effective_title),
-                Some(harness),
-            );
+            let _ = reg.set_title(&window_id, &effective_title);
         }
     }
 
-    // 5. Persist layout snapshot
+    // 4. Persist layout snapshot
     let _ = crate::core::persistence::save_session_layout(project);
 
     Ok(())
+}
+
+fn resolve_current_tmux_project_opt() -> Option<String> {
+    Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "#{?#{@hx_project},#{@hx_project},#{?#{@ax_project},#{@ax_project},#{session_name}}}",
+        ])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("agy-").unwrap_or(&s).to_string())
 }
 
 /// Join another tab into current window as a split pane
@@ -2631,6 +2623,18 @@ pub fn run_join(target: Option<String>, vertical: bool) -> Result<()> {
             .args(["set-option", "-p", "@harness", &cur_harness])
             .status();
     }
+    let cur_cid = Command::new("tmux")
+        .args(["display-message", "-p", "#{@conversation_id}"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref cid) = cur_cid {
+        let _ = Command::new("tmux")
+            .args(["set-option", "-p", "@conversation_id", cid])
+            .status();
+    }
 
     if let Some(t) = target {
         let split_flag = if vertical { "-v" } else { "-h" };
@@ -2645,7 +2649,7 @@ pub fn run_join(target: Option<String>, vertical: bool) -> Result<()> {
                 "-p",
                 "-t",
                 &target_arg,
-                "#{pane_id}|#{?#{@harness},#{@harness},#{pane_current_command}}",
+                "#{pane_id}|#{?#{@harness},#{@harness},#{pane_current_command}}|#{@conversation_id}",
             ])
             .output()
             .ok()
@@ -2655,23 +2659,47 @@ pub fn run_join(target: Option<String>, vertical: bool) -> Result<()> {
         let src_parts: Vec<&str> = src_info.split('|').collect();
         let src_pane_id = src_parts.first().copied().unwrap_or("").to_string();
         let src_harness = src_parts.get(1).copied().unwrap_or("").to_string();
+        let src_cid = src_parts
+            .get(2)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
 
         let status = Command::new("tmux")
             .args(["join-pane", split_flag, "-s", &target_arg])
             .status()?;
         if !status.success() {
             eprintln!("Failed to join tab {}", target_arg);
-        } else if !src_pane_id.is_empty() && !src_harness.is_empty() {
-            let _ = Command::new("tmux")
-                .args([
-                    "set-option",
-                    "-p",
-                    "-t",
-                    &src_pane_id,
-                    "@harness",
-                    &src_harness,
-                ])
-                .status();
+        } else {
+            if !src_pane_id.is_empty() && !src_harness.is_empty() {
+                let _ = Command::new("tmux")
+                    .args([
+                        "set-option",
+                        "-p",
+                        "-t",
+                        &src_pane_id,
+                        "@harness",
+                        &src_harness,
+                    ])
+                    .status();
+            }
+            if !src_pane_id.is_empty() {
+                if let Some(ref cid) = src_cid {
+                    let _ = Command::new("tmux")
+                        .args([
+                            "set-option",
+                            "-p",
+                            "-t",
+                            &src_pane_id,
+                            "@conversation_id",
+                            cid,
+                        ])
+                        .status();
+                }
+            }
+            if let Some(proj) = resolve_current_tmux_project_opt() {
+                let _ = crate::core::save_session_layout_explicit(&proj);
+            }
         }
         return Ok(());
     }
@@ -2734,7 +2762,7 @@ pub fn run_join(target: Option<String>, vertical: bool) -> Result<()> {
                 "-p",
                 "-t",
                 &target_arg,
-                "#{pane_id}|#{?#{@harness},#{@harness},#{pane_current_command}}",
+                "#{pane_id}|#{?#{@harness},#{@harness},#{pane_current_command}}|#{@conversation_id}",
             ])
             .output()
             .ok()
@@ -2744,22 +2772,48 @@ pub fn run_join(target: Option<String>, vertical: bool) -> Result<()> {
         let src_parts: Vec<&str> = src_info.split('|').collect();
         let src_pane_id = src_parts.first().copied().unwrap_or("").to_string();
         let src_harness = src_parts.get(1).copied().unwrap_or("").to_string();
+        let src_cid = src_parts
+            .get(2)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
 
         let status = Command::new("tmux")
             .args(["join-pane", split_flag, "-s", &target_arg])
             .status();
 
-        if status.is_ok() && !src_pane_id.is_empty() && !src_harness.is_empty() {
-            let _ = Command::new("tmux")
-                .args([
-                    "set-option",
-                    "-p",
-                    "-t",
-                    &src_pane_id,
-                    "@harness",
-                    &src_harness,
-                ])
-                .status();
+        if let Ok(st) = status {
+            if st.success() {
+                if !src_pane_id.is_empty() && !src_harness.is_empty() {
+                    let _ = Command::new("tmux")
+                        .args([
+                            "set-option",
+                            "-p",
+                            "-t",
+                            &src_pane_id,
+                            "@harness",
+                            &src_harness,
+                        ])
+                        .status();
+                }
+                if !src_pane_id.is_empty() {
+                    if let Some(ref cid) = src_cid {
+                        let _ = Command::new("tmux")
+                            .args([
+                                "set-option",
+                                "-p",
+                                "-t",
+                                &src_pane_id,
+                                "@conversation_id",
+                                cid,
+                            ])
+                            .status();
+                    }
+                }
+                if let Some(proj) = resolve_current_tmux_project_opt() {
+                    let _ = crate::core::save_session_layout_explicit(&proj);
+                }
+            }
         }
     }
 
@@ -2771,6 +2825,8 @@ pub fn run_unsplit() -> Result<()> {
     let status = Command::new("tmux").args(["break-pane", "-d"]).status()?;
     if !status.success() {
         eprintln!("Failed to unsplit pane (pane might already be sole pane in window)");
+    } else if let Some(proj) = resolve_current_tmux_project_opt() {
+        let _ = crate::core::save_session_layout_explicit(&proj);
     }
     Ok(())
 }
@@ -3162,6 +3218,13 @@ pub fn ensure_hook_installed_at(hook_path: &Path) -> Result<PathBuf> {
                 "command": "hx hook",
                 "timeout": 5
             }
+        ],
+        "UserPromptSubmit": [
+            {
+                "type": "command",
+                "command": "hx hook",
+                "timeout": 5
+            }
         ]
     });
 
@@ -3263,101 +3326,69 @@ pub fn ensure_claude_hooks_installed_at(settings_path: &Path) -> Result<PathBuf>
             *hooks_val = serde_json::json!({});
         }
         if let Some(hooks_obj) = hooks_val.as_object_mut() {
-            // Prune any hx hook from UserPromptSubmit (no running indicators)
-            if let Some(submit_arr) = hooks_obj
-                .get_mut("UserPromptSubmit")
-                .and_then(|v| v.as_array_mut())
-            {
-                submit_arr.retain(|item| {
-                    if let Some(cmd) = item.get("command").and_then(|c| c.as_str()) {
-                        if cmd.contains("hx hook")
-                            || cmd.contains("ax hook")
-                            || cmd.contains("agymux hook")
-                        {
-                            return false;
-                        }
-                    }
-                    if let Some(sub_hooks) = item.get("hooks").and_then(|h| h.as_array()) {
-                        let has_cmd = sub_hooks.iter().any(|sub| {
-                            sub.get("command")
-                                .and_then(|c| c.as_str())
-                                .map(|c| {
-                                    c.contains("hx hook")
-                                        || c.contains("ax hook")
-                                        || c.contains("agymux hook")
-                                })
-                                .unwrap_or(false)
-                        });
-                        if has_cmd {
-                            return false;
-                        }
-                    }
-                    true
-                });
-            }
-
-            // Ensure Stop hook has "hx hook" to set turn-completion alerts
-            let stop_val = hooks_obj
-                .entry("Stop")
-                .or_insert_with(|| serde_json::json!([]));
-            if !stop_val.is_array() {
-                *stop_val = serde_json::json!([]);
-            }
-            if let Some(stop_arr) = stop_val.as_array_mut() {
-                // Prune any legacy "hx hook --running" commands
-                stop_arr.retain(|item| {
-                    if let Some(cmd) = item.get("command").and_then(|c| c.as_str()) {
-                        if cmd.contains("--running")
-                            || cmd.contains("ax hook")
-                            || cmd.contains("agymux hook")
-                        {
-                            return false;
-                        }
-                    }
-                    if let Some(sub_hooks) = item.get("hooks").and_then(|h| h.as_array()) {
-                        let has_cmd = sub_hooks.iter().any(|sub| {
-                            sub.get("command")
-                                .and_then(|c| c.as_str())
-                                .map(|c| {
-                                    c.contains("--running")
-                                        || c.contains("ax hook")
-                                        || c.contains("agymux hook")
-                                })
-                                .unwrap_or(false)
-                        });
-                        if has_cmd {
-                            return false;
-                        }
-                    }
-                    true
-                });
-
-                let already_present = stop_arr.iter().any(|item| {
-                    if let Some(cmd) = item.get("command").and_then(|c| c.as_str()) {
-                        if cmd == "hx hook" {
-                            return true;
-                        }
-                    }
-                    if let Some(sub_hooks) = item.get("hooks").and_then(|h| h.as_array()) {
-                        if sub_hooks.iter().any(|sub| {
-                            sub.get("command").and_then(|c| c.as_str()) == Some("hx hook")
-                        }) {
-                            return true;
-                        }
-                    }
-                    false
-                });
-
-                if !already_present {
-                    let hook_entry = serde_json::json!({
-                        "hooks": [
+            for hook_event in ["UserPromptSubmit", "Stop"] {
+                let event_val = hooks_obj
+                    .entry(hook_event)
+                    .or_insert_with(|| serde_json::json!([]));
+                if !event_val.is_array() {
+                    *event_val = serde_json::json!([]);
+                }
+                if let Some(event_arr) = event_val.as_array_mut() {
+                    // Prune any legacy "hx hook --running", "ax hook", or "agymux hook" commands
+                    event_arr.retain(|item| {
+                        if let Some(cmd) = item.get("command").and_then(|c| c.as_str()) {
+                            if cmd.contains("--running")
+                                || cmd.contains("ax hook")
+                                || cmd.contains("agymux hook")
                             {
-                                "type": "command",
-                                "command": "hx hook"
+                                return false;
                             }
-                        ]
+                        }
+                        if let Some(sub_hooks) = item.get("hooks").and_then(|h| h.as_array()) {
+                            let has_legacy = sub_hooks.iter().any(|sub| {
+                                sub.get("command")
+                                    .and_then(|c| c.as_str())
+                                    .map(|c| {
+                                        c.contains("--running")
+                                            || c.contains("ax hook")
+                                            || c.contains("agymux hook")
+                                    })
+                                    .unwrap_or(false)
+                            });
+                            if has_legacy {
+                                return false;
+                            }
+                        }
+                        true
                     });
-                    stop_arr.push(hook_entry);
+
+                    let already_present = event_arr.iter().any(|item| {
+                        if let Some(cmd) = item.get("command").and_then(|c| c.as_str()) {
+                            if cmd == "hx hook" {
+                                return true;
+                            }
+                        }
+                        if let Some(sub_hooks) = item.get("hooks").and_then(|h| h.as_array()) {
+                            if sub_hooks.iter().any(|sub| {
+                                sub.get("command").and_then(|c| c.as_str()) == Some("hx hook")
+                            }) {
+                                return true;
+                            }
+                        }
+                        false
+                    });
+
+                    if !already_present {
+                        let hook_entry = serde_json::json!({
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "hx hook"
+                                }
+                            ]
+                        });
+                        event_arr.push(hook_entry);
+                    }
                 }
             }
         }
@@ -3672,6 +3703,10 @@ mod tests {
         assert!(read_back.get("hx-tab-sync").is_some());
         assert_eq!(read_back["hx-tab-sync"]["enabled"], true);
         assert_eq!(read_back["hx-tab-sync"]["Stop"][0]["command"], "hx hook");
+        assert_eq!(
+            read_back["hx-tab-sync"]["UserPromptSubmit"][0]["command"],
+            "hx hook"
+        );
     }
 
     #[test]
@@ -3841,12 +3876,13 @@ mod tests {
         assert_eq!(read_back["outputStyle"], "Concise");
         assert_eq!(read_back["permissions"]["allow"][0], "Bash(git status)");
 
-        // Verify legacy hx hooks are pruned while custom hooks remain
+        // Verify legacy hx hooks are pruned while custom hooks remain and hx hook is installed
         let hooks = &read_back["hooks"];
         assert!(hooks.is_object());
         let submit_arr = hooks["UserPromptSubmit"].as_array().unwrap();
-        assert_eq!(submit_arr.len(), 1);
+        assert_eq!(submit_arr.len(), 2);
         assert_eq!(submit_arr[0]["hooks"][0]["command"], "echo keep-me");
+        assert_eq!(submit_arr[1]["hooks"][0]["command"], "hx hook");
         let stop_arr = hooks["Stop"].as_array().unwrap();
         assert_eq!(stop_arr.len(), 1);
         assert_eq!(stop_arr[0]["hooks"][0]["command"], "hx hook");
@@ -3980,5 +4016,32 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_derive_title_from_prompt() {
+        assert_eq!(
+            derive_title_from_prompt("# Fix bug in tab registry"),
+            "Fix bug in tab registry"
+        );
+        assert_eq!(
+            derive_title_from_prompt("> - [ ] Implement feature"),
+            "Implement feature"
+        );
+        assert_eq!(
+            derive_title_from_prompt("`cargo test --lib`"),
+            "cargo test --lib"
+        );
+        assert_eq!(
+            derive_title_from_prompt(
+                "A very long prompt that goes on and on and on and exceeds twenty eight characters"
+            ),
+            "A very long prompt that goes"
+        );
+        assert_eq!(
+            derive_title_from_prompt("<USER_REQUEST># Refactor auth</USER_REQUEST>"),
+            "Refactor auth"
+        );
+        assert_eq!(derive_title_from_prompt(""), "new");
     }
 }

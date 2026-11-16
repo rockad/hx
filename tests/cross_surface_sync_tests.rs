@@ -409,3 +409,300 @@ fn test_sanitize_title_length_and_characters() {
         "Hello  World  Test"
     );
 }
+
+// -----------------------------------------------------------------------------
+// Tab Sync & Hook Parsing Integration & Unit Tests
+// -----------------------------------------------------------------------------
+
+struct TestTmuxSession {
+    session_name: String,
+    window_id: String,
+}
+
+impl TestTmuxSession {
+    fn new(prefix: &str, initial_win_name: &str) -> Option<Self> {
+        let unique_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let session_name = format!("{}-{}", prefix, unique_id);
+
+        let status = std::process::Command::new("tmux")
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &session_name,
+                "-n",
+                initial_win_name,
+            ])
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+
+        let output = std::process::Command::new("tmux")
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                &format!("{}:1", session_name),
+                "#{window_id}",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &session_name])
+                .status();
+            return None;
+        }
+
+        let window_id = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        Some(Self {
+            session_name,
+            window_id,
+        })
+    }
+
+    fn window_name(&self) -> String {
+        let output = std::process::Command::new("tmux")
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                &self.window_id,
+                "#{window_name}",
+            ])
+            .output()
+            .expect("tmux display-message window_name");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn user_renamed(&self) -> String {
+        let output = std::process::Command::new("tmux")
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                &self.window_id,
+                "#{@user_renamed}",
+            ])
+            .output()
+            .expect("tmux display-message user_renamed");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+}
+
+impl Drop for TestTmuxSession {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("tmux")
+            .args(["kill-session", "-t", &self.session_name])
+            .status();
+        let _ = hx::core::TabRegistry::unbind_window_static(&self.window_id);
+    }
+}
+
+#[test]
+fn test_parse_rename_command_variants() {
+    use hx::parse_rename_command;
+
+    // Direct /rename and /title prefixes
+    assert_eq!(
+        parse_rename_command("/rename my-awesome-feature"),
+        Some("my-awesome-feature")
+    );
+    assert_eq!(
+        parse_rename_command("/title my-awesome-feature"),
+        Some("my-awesome-feature")
+    );
+    assert_eq!(
+        parse_rename_command("/rename: my-awesome-feature"),
+        Some("my-awesome-feature")
+    );
+    assert_eq!(
+        parse_rename_command("/title: my-awesome-feature"),
+        Some("my-awesome-feature")
+    );
+    assert_eq!(
+        parse_rename_command("  /rename   spaced-feature   "),
+        Some("spaced-feature")
+    );
+
+    // Negative cases: empty or non-command prompts
+    assert_eq!(parse_rename_command("/rename"), None);
+    assert_eq!(parse_rename_command("/title"), None);
+    assert_eq!(parse_rename_command("/rename:"), None);
+    assert_eq!(parse_rename_command("/renamed something"), None);
+    assert_eq!(parse_rename_command("/titles something"), None);
+    assert_eq!(
+        parse_rename_command("Please /rename the database connection"),
+        None
+    );
+    assert_eq!(
+        parse_rename_command("Fix authentication bug in token parser"),
+        None
+    );
+}
+
+#[test]
+fn test_hook_parsing_rename_updates_window_and_tab_registry() {
+    use hx::core::{AgentHarness, TabRegistry};
+    use hx::run_hook_core;
+
+    let Some(session) = TestTmuxSession::new("hx-test-hook-rename", "+ new") else {
+        eprintln!("tmux unavailable; skipping live hook rename test");
+        return;
+    };
+
+    let conv_id = format!("conv-rename-{}", session.session_name);
+    TabRegistry::bind_full_atomic_static(
+        &session.window_id,
+        &conv_id,
+        Some("test-proj"),
+        Some("+ new"),
+        Some(AgentHarness::Antigravity),
+    )
+    .expect("bind TabRegistry");
+
+    let payload = serde_json::json!({
+        "conversationId": conv_id,
+        "prompt": "/rename my-awesome-feature",
+        "hookEventName": "turn"
+    })
+    .to_string();
+
+    let res = run_hook_core(&payload, None, true, Some(&session.window_id));
+    assert!(res.is_ok(), "run_hook_core should succeed: {:?}", res);
+
+    // 1. Verify tmux window name is updated
+    assert_eq!(session.window_name(), "my-awesome-feature");
+
+    // 2. Verify tmux window option @user_renamed is set to 1
+    assert_eq!(session.user_renamed(), "1");
+
+    // 3. Verify TabRegistry title in SQLite is updated
+    let reg_title = TabRegistry::get_title_static(&session.window_id);
+    assert_eq!(reg_title.as_deref(), Some("my-awesome-feature"));
+}
+
+#[test]
+fn test_hook_parsing_initial_prompt_renames_new_tab() {
+    use hx::core::{AgentHarness, TabRegistry};
+    use hx::{derive_title_from_prompt, run_hook_core};
+
+    let Some(session) = TestTmuxSession::new("hx-test-hook-init", "+ new") else {
+        eprintln!("tmux unavailable; skipping live initial prompt test");
+        return;
+    };
+
+    let conv_id = format!("conv-init-{}", session.session_name);
+    TabRegistry::bind_full_atomic_static(
+        &session.window_id,
+        &conv_id,
+        Some("test-proj"),
+        Some("+ new"),
+        Some(AgentHarness::Antigravity),
+    )
+    .expect("bind TabRegistry");
+
+    let prompt = "Implement OAuth2 login with Google authentication provider";
+    let expected_derived = derive_title_from_prompt(prompt);
+    assert_ne!(expected_derived, "+ new");
+
+    let payload = serde_json::json!({
+        "conversationId": conv_id,
+        "prompt": prompt,
+        "hookEventName": "turn"
+    })
+    .to_string();
+
+    let res = run_hook_core(&payload, None, true, Some(&session.window_id));
+    assert!(res.is_ok(), "run_hook_core should succeed: {:?}", res);
+
+    // 1. Verify tmux window name was renamed to derived prompt title
+    assert_eq!(session.window_name(), expected_derived);
+
+    // 2. Verify TabRegistry title in SQLite matches derived title
+    let reg_title = TabRegistry::get_title_static(&session.window_id);
+    assert_eq!(reg_title.as_deref(), Some(expected_derived.as_str()));
+}
+
+#[test]
+fn test_hook_parsing_subsequent_prompt_keeps_title_stable() {
+    use hx::core::{AgentHarness, TabRegistry};
+    use hx::run_hook_core;
+
+    let Some(session) = TestTmuxSession::new("hx-test-hook-stable", "feature-login") else {
+        eprintln!("tmux unavailable; skipping live subsequent prompt test");
+        return;
+    };
+
+    let conv_id = format!("conv-subseq-{}", session.session_name);
+    TabRegistry::bind_full_atomic_static(
+        &session.window_id,
+        &conv_id,
+        Some("test-proj"),
+        Some("feature-login"),
+        Some(AgentHarness::Antigravity),
+    )
+    .expect("bind TabRegistry");
+
+    // Subsequent turn prompt (window name is already "feature-login", not "+ new")
+    let payload = serde_json::json!({
+        "conversationId": conv_id,
+        "prompt": "Can you also add integration tests for refresh token expiration?",
+        "hookEventName": "turn"
+    })
+    .to_string();
+
+    let res = run_hook_core(&payload, None, true, Some(&session.window_id));
+    assert!(res.is_ok(), "run_hook_core should succeed: {:?}", res);
+
+    // 1. Verify tmux window name did NOT churn
+    assert_eq!(session.window_name(), "feature-login");
+
+    // 2. Verify TabRegistry title remains stable
+    let reg_title = TabRegistry::get_title_static(&session.window_id);
+    assert_eq!(reg_title.as_deref(), Some("feature-login"));
+}
+
+#[test]
+fn test_run_rename_updates_tab_registry_and_user_renamed() {
+    use hx::core::{AgentHarness, TabRegistry};
+    use hx::run_rename;
+
+    let Some(session) = TestTmuxSession::new("hx-test-run-rename", "initial-tab") else {
+        eprintln!("tmux unavailable; skipping live run_rename test");
+        return;
+    };
+
+    let conv_id = format!("conv-rename-manual-{}", session.session_name);
+    TabRegistry::bind_full_atomic_static(
+        &session.window_id,
+        &conv_id,
+        Some("test-proj"),
+        Some("initial-tab"),
+        Some(AgentHarness::Antigravity),
+    )
+    .expect("bind TabRegistry");
+
+    // Call run_rename with target pointing to the test window
+    let res = run_rename(
+        Some("custom-renamed-tab".to_string()),
+        Some(session.window_id.clone()),
+        "test-proj",
+    );
+    assert!(res.is_ok(), "run_rename should succeed: {:?}", res);
+
+    // 1. Verify tmux window name updated
+    assert_eq!(session.window_name(), "custom-renamed-tab");
+
+    // 2. Verify tmux window option @user_renamed is set to 1
+    assert_eq!(session.user_renamed(), "1");
+
+    // 3. Verify TabRegistry title in SQLite updated
+    let reg_title = TabRegistry::get_title_static(&session.window_id);
+    assert_eq!(reg_title.as_deref(), Some("custom-renamed-tab"));
+}

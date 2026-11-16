@@ -7,10 +7,11 @@ pub mod transcript;
 
 pub use harness::AgentHarness;
 pub use persistence::{
-    delete_session_history_entry, find_missing_windows, list_session_history,
+    build_pane_command, delete_session_history_entry, find_missing_windows, list_session_history,
     prune_session_history, restore_session_from_history, restore_session_layout,
-    restore_session_snapshot, save_named_session_layout, save_session_layout, session_history_dir,
-    session_snapshot_path, sessions_dir, write_session_snapshot, LiveWindow, PaneSnapshot,
+    restore_session_snapshot, save_named_session_layout, save_session_layout,
+    save_session_layout_explicit, session_history_dir, session_snapshot_path, sessions_dir,
+    write_session_snapshot, write_session_snapshot_with_options, LiveWindow, PaneSnapshot,
     SessionSnapshot, WindowSnapshot,
 };
 pub use project::{ProjectItem, ProjectScanner};

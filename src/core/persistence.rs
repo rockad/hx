@@ -13,6 +13,8 @@ pub struct PaneSnapshot {
     pub command: Option<String>,
     #[serde(default)]
     pub harness: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,13 +99,27 @@ fn sanitize_snapshot_name(name: &str) -> String {
         .collect()
 }
 
-/// Save a snapshot of the active tmux session layout for `project`
+/// Save a snapshot of the active tmux session layout for `project` (passive save, protects multi-window layout)
 pub fn save_session_layout(project: &str) -> Result<PathBuf> {
-    save_named_session_layout(project, None)
+    save_named_session_layout_with_options(project, None, false)
+}
+
+/// Save a snapshot of the active tmux session layout for `project` explicitly allowing shrink to single window
+pub fn save_session_layout_explicit(project: &str) -> Result<PathBuf> {
+    save_named_session_layout_with_options(project, None, true)
 }
 
 /// Save a snapshot of the active tmux session layout for `project` with an optional custom name/label
 pub fn save_named_session_layout(project: &str, name: Option<&str>) -> Result<PathBuf> {
+    save_named_session_layout_with_options(project, name, true)
+}
+
+/// Save a snapshot of the active tmux session layout for `project` with options
+pub fn save_named_session_layout_with_options(
+    project: &str,
+    name: Option<&str>,
+    allow_shrink_to_single: bool,
+) -> Result<PathBuf> {
     if project.is_empty() {
         anyhow::bail!("Cannot save session snapshot for empty project");
     }
@@ -165,7 +181,7 @@ pub fn save_named_session_layout(project: &str, name: Option<&str>) -> Result<Pa
                 Some(parts[5].trim().to_string())
             };
 
-            // Query panes for this window: index, current path, current command, pane-level harness
+            // Query panes for this window: index, current path, current command, pane-level harness, conversation_id
             let pane_target = format!("{}:{}", s_name, index);
             let pane_out = Command::new("tmux")
                 .args([
@@ -173,7 +189,7 @@ pub fn save_named_session_layout(project: &str, name: Option<&str>) -> Result<Pa
                     "-t",
                     &pane_target,
                     "-F",
-                    "#{pane_index}|#{pane_current_path}|#{pane_current_command}|#{@harness}",
+                    "#{pane_index}|#{pane_current_path}|#{pane_current_command}|#{@harness}|#{@conversation_id}",
                 ])
                 .output();
 
@@ -196,11 +212,17 @@ pub fn save_named_session_layout(project: &str, name: Option<&str>) -> Result<Pa
                                 .map(|s| s.trim())
                                 .filter(|s| !s.is_empty())
                                 .map(|s| s.to_string());
+                            let pconversation_id = pparts
+                                .get(4)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string());
                             panes.push(PaneSnapshot {
                                 index: pidx,
                                 path,
                                 command: cmd,
                                 harness: pharness,
+                                conversation_id: pconversation_id,
                             });
                         }
                     }
@@ -233,7 +255,8 @@ pub fn save_named_session_layout(project: &str, name: Option<&str>) -> Result<Pa
     };
 
     let file_path = session_snapshot_path(project);
-    let wrote_canonical = write_session_snapshot(&file_path, &snapshot)?;
+    let wrote_canonical =
+        write_session_snapshot_with_options(&file_path, &snapshot, allow_shrink_to_single)?;
 
     if wrote_canonical {
         let hist_dir = session_history_dir(project);
@@ -358,8 +381,20 @@ pub fn delete_session_history_entry(project: &str, timestamp: i64) -> Result<()>
 }
 
 /// Guarded session snapshot writer with backup (.json.bak) and empty/default session overwrite protection.
+/// Backwards-compatible wrapper allowing shrink to single window (e.g. for explicit user actions).
 /// Returns Ok(true) if the file was written, Ok(false) if overwrite was skipped to preserve multi-window layout.
 pub fn write_session_snapshot(file_path: &Path, snapshot: &SessionSnapshot) -> Result<bool> {
+    write_session_snapshot_with_options(file_path, snapshot, true)
+}
+
+/// Guarded session snapshot writer with backup (.json.bak) and multi-window protection options.
+/// When `allow_shrink_to_single` is false, skips overwriting multi-window snapshots with <= 1 window.
+/// Preserves `.json.bak`: only copies `file_path` to `.json.bak` if `!bak_path.exists()` OR `existing.windows.len() > 1`.
+pub fn write_session_snapshot_with_options(
+    file_path: &Path,
+    snapshot: &SessionSnapshot,
+    allow_shrink_to_single: bool,
+) -> Result<bool> {
     if let Some(parent) = file_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -367,8 +402,20 @@ pub fn write_session_snapshot(file_path: &Path, snapshot: &SessionSnapshot) -> R
     if file_path.exists() {
         if let Ok(existing_content) = fs::read_to_string(file_path) {
             if let Ok(existing) = serde_json::from_str::<SessionSnapshot>(&existing_content) {
-                let _ = fs::copy(file_path, file_path.with_extension("json.bak"));
+                let bak_path = file_path.with_extension("json.bak");
+                if !bak_path.exists() || existing.windows.len() > 1 {
+                    let _ = fs::copy(file_path, &bak_path);
+                }
+
                 if existing.windows.len() > 1 && snapshot.windows.len() <= 1 {
+                    if !allow_shrink_to_single {
+                        eprintln!(
+                            "hx: Preserving existing multi-window snapshot for '{}' (passive save skipped shrink to <= 1 window)",
+                            snapshot.project
+                        );
+                        return Ok(false);
+                    }
+
                     let is_unconfigured = snapshot.windows.is_empty()
                         || snapshot.windows.iter().all(|w| {
                             (w.name == "+ new" || w.name == "term") && w.conversation_id.is_none()
@@ -563,7 +610,7 @@ pub fn restore_session_snapshot(project: &str, snapshot: &SessionSnapshot) -> Re
             }
 
             apply_window_snapshot_options_target(&win_target, first_win);
-            restore_panes_and_layout_target(&win_target, first_win);
+            restore_panes_and_layout_target(project, &win_target, first_win);
 
             for win in &snapshot.windows[1..] {
                 create_and_restore_window(
@@ -609,11 +656,24 @@ pub fn restore_session_snapshot(project: &str, snapshot: &SessionSnapshot) -> Re
         Some(&first_win.name),
     )?;
 
-    apply_window_snapshot_options(&s_name, first_win);
-    restore_panes_and_layout(&s_name, first_win);
+    let actual_first_idx: usize = Command::new("tmux")
+        .args(["list-windows", "-t", &s_name, "-F", "#{window_index}"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| {
+            s.lines()
+                .next()
+                .and_then(|l| l.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(1);
+
+    let first_target = format!("{}:{}", s_name, actual_first_idx);
+    apply_window_snapshot_options_target(&first_target, first_win);
+    restore_panes_and_layout_target(project, &first_target, first_win);
 
     let mut existing_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    existing_indices.insert(first_win.index);
+    existing_indices.insert(actual_first_idx);
 
     for win in &snapshot.windows[1..] {
         create_and_restore_window(
@@ -626,11 +686,7 @@ pub fn restore_session_snapshot(project: &str, snapshot: &SessionSnapshot) -> Re
     }
 
     let _ = Command::new("tmux")
-        .args([
-            "select-window",
-            "-t",
-            &format!("{}:{}", s_name, first_win.index),
-        ])
+        .args(["select-window", "-t", &first_target])
         .status();
 
     Ok(true)
@@ -693,7 +749,7 @@ fn create_and_restore_window(
     existing_indices.insert(created_idx);
     let target = format!("{}:{}", session, created_idx);
     apply_window_snapshot_options_target(&target, win);
-    restore_panes_and_layout_target(&target, win);
+    restore_panes_and_layout_target(project, &target, win);
 }
 
 fn build_window_command(project: &str, win: &WindowSnapshot) -> String {
@@ -726,7 +782,11 @@ pub fn apply_window_snapshot_options_target(target: &str, win: &WindowSnapshot) 
             .args(["set-option", "-p", "-t", target, "@harness", h])
             .status();
     }
-    if let Some(ref cid) = win.conversation_id {
+    let effective_cid = win
+        .conversation_id
+        .as_deref()
+        .or_else(|| win.panes.first().and_then(|p| p.conversation_id.as_deref()));
+    if let Some(cid) = effective_cid {
         let _ = crate::tmux::TmuxDriver::set_window_option(target, "@conversation_id", cid);
         let _ = crate::core::TabRegistry::bind_static(target, cid);
     }
@@ -740,28 +800,140 @@ pub fn apply_window_snapshot_options(session: &str, win: &WindowSnapshot) {
     apply_window_snapshot_options_target(&target, win);
 }
 
-pub fn restore_panes_and_layout_target(target: &str, win: &WindowSnapshot) {
+/// Helper to construct the launch command for a restored pane
+pub fn build_pane_command(
+    project: &str,
+    win: &WindowSnapshot,
+    pane: &PaneSnapshot,
+) -> Option<String> {
+    if let Some(h) = pane
+        .harness
+        .as_deref()
+        .filter(|h| *h != "term" && !h.is_empty())
+    {
+        let cid = pane
+            .conversation_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if win.panes.len() <= 1 {
+                    win.conversation_id.as_deref().filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
+        let cmd = if let Some(c) = cid {
+            format!(
+                "hx run -H {} --project '{}' --conversation '{}'",
+                h, project, c
+            )
+        } else {
+            format!("hx run -H {} --project '{}'", h, project)
+        };
+        return Some(cmd);
+    }
+
+    if let Some(cmd_raw) = pane.command.as_deref() {
+        let cmd_name = cmd_raw.split_whitespace().next().unwrap_or(cmd_raw);
+        if matches!(cmd_name, "agy" | "claude" | "opencode" | "codex") {
+            let cid = pane.conversation_id.as_deref().filter(|s| !s.is_empty());
+            let cmd = if let Some(c) = cid {
+                format!(
+                    "hx run -H {} --project '{}' --conversation '{}'",
+                    cmd_name, project, c
+                )
+            } else {
+                format!("hx run -H {} --project '{}'", cmd_name, project)
+            };
+            return Some(cmd);
+        }
+    }
+
+    None
+}
+
+pub fn restore_panes_and_layout_target(project: &str, target: &str, win: &WindowSnapshot) {
+    // 1. Set first pane's @harness and @conversation_id BEFORE splitting
+    // (while {target} has only 1 pane, targeting {target} directly with set-option -p -t <target>)
+    if let Some(first_pane) = win.panes.first() {
+        if let Some(ref h) = first_pane.harness {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-p", "-t", target, "@harness", h])
+                .status();
+        } else if let Some(ref h) = win.harness {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-p", "-t", target, "@harness", h])
+                .status();
+        }
+        let first_cid = first_pane
+            .conversation_id
+            .as_deref()
+            .or(win.conversation_id.as_deref());
+        if let Some(cid) = first_cid {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-p", "-t", target, "@conversation_id", cid])
+                .status();
+        }
+    } else {
+        if let Some(ref h) = win.harness {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-p", "-t", target, "@harness", h])
+                .status();
+        }
+        if let Some(ref cid) = win.conversation_id {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-p", "-t", target, "@conversation_id", cid])
+                .status();
+        }
+    }
+
+    // 2. Split subsequent panes and set pane options directly on created pane_id
     if win.panes.len() > 1 {
         for pane in &win.panes[1..] {
-            let _ = Command::new("tmux")
-                .args(["split-window", "-t", target, "-c", &pane.path])
-                .status();
-            if let Some(ref h) = pane.harness {
-                let pane_target = format!("{}.{}", target, pane.index);
-                let _ = Command::new("tmux")
-                    .args(["set-option", "-p", "-t", &pane_target, "@harness", h])
-                    .status();
+            let cmd_opt = build_pane_command(project, win, pane);
+            let mut split_cmd = Command::new("tmux");
+            split_cmd.args([
+                "split-window",
+                "-t",
+                target,
+                "-c",
+                &pane.path,
+                "-P",
+                "-F",
+                "#{pane_id}",
+            ]);
+            if let Some(ref cmd) = cmd_opt {
+                split_cmd.arg(cmd);
+            }
+            let pane_id = split_cmd
+                .output()
+                .ok()
+                .and_then(|o| {
+                    if o.status.success() {
+                        String::from_utf8(o.stdout).ok()
+                    } else {
+                        None
+                    }
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(ref pid) = pane_id {
+                if let Some(ref h) = pane.harness {
+                    let _ = Command::new("tmux")
+                        .args(["set-option", "-p", "-t", pid, "@harness", h])
+                        .status();
+                }
+                if let Some(ref cid) = pane.conversation_id {
+                    let _ = Command::new("tmux")
+                        .args(["set-option", "-p", "-t", pid, "@conversation_id", cid])
+                        .status();
+                }
             }
         }
     }
-    if let Some(first_pane) = win.panes.first() {
-        if let Some(ref h) = first_pane.harness {
-            let pane_target = format!("{}.{}", target, first_pane.index);
-            let _ = Command::new("tmux")
-                .args(["set-option", "-p", "-t", &pane_target, "@harness", h])
-                .status();
-        }
-    }
+
+    // 3. Apply window layout
     if let Some(ref l) = win.layout {
         let _ = Command::new("tmux")
             .args(["select-layout", "-t", target, l])
@@ -771,7 +943,8 @@ pub fn restore_panes_and_layout_target(target: &str, win: &WindowSnapshot) {
 
 pub fn restore_panes_and_layout(session: &str, win: &WindowSnapshot) {
     let target = format!("{}:{}", session, win.index);
-    restore_panes_and_layout_target(&target, win);
+    let project = session.strip_prefix("agy-").unwrap_or(session);
+    restore_panes_and_layout_target(project, &target, win);
 }
 
 #[cfg(test)]
@@ -799,12 +972,14 @@ mod tests {
                             path: "/home/user/project".to_string(),
                             command: Some("zsh".to_string()),
                             harness: Some("agy".to_string()),
+                            conversation_id: Some("conv-123".to_string()),
                         },
                         PaneSnapshot {
                             index: 1,
                             path: "/home/user/project/src".to_string(),
                             command: None,
                             harness: None,
+                            conversation_id: None,
                         },
                     ],
                 },
@@ -820,6 +995,7 @@ mod tests {
                         path: "/home/user/project".to_string(),
                         command: Some("claude".to_string()),
                         harness: Some("claude".to_string()),
+                        conversation_id: None,
                     }],
                 },
             ],
@@ -1096,5 +1272,233 @@ mod tests {
         maybe_migrate_legacy_sessions(&target);
         assert!(target.exists());
         assert!(target.join("sample.json").exists());
+    }
+
+    #[test]
+    fn test_write_session_snapshot_passive_shrink_guard_and_backup_preservation() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("my-proj.json");
+        let bak_path = file_path.with_extension("json.bak");
+
+        let multi_snapshot = SessionSnapshot {
+            project: "my-proj".to_string(),
+            session_name: "agy-my-proj".to_string(),
+            timestamp: 1000,
+            name: None,
+            windows: vec![
+                WindowSnapshot {
+                    index: 1,
+                    name: "tab-1".to_string(),
+                    harness: Some("agy".to_string()),
+                    conversation_id: Some("conv-1".to_string()),
+                    user_renamed: false,
+                    layout: None,
+                    panes: vec![],
+                },
+                WindowSnapshot {
+                    index: 2,
+                    name: "tab-2".to_string(),
+                    harness: Some("claude".to_string()),
+                    conversation_id: Some("conv-2".to_string()),
+                    user_renamed: true,
+                    layout: None,
+                    panes: vec![],
+                },
+            ],
+        };
+
+        // 1. Initial write of multi-window layout
+        let res = write_session_snapshot_with_options(&file_path, &multi_snapshot, true).unwrap();
+        assert!(res);
+        assert!(file_path.exists());
+
+        // 2. Passive save with configured single window (allow_shrink_to_single = false)
+        let conf_single = SessionSnapshot {
+            project: "my-proj".to_string(),
+            session_name: "agy-my-proj".to_string(),
+            timestamp: 2000,
+            name: None,
+            windows: vec![WindowSnapshot {
+                index: 1,
+                name: "tab-1".to_string(),
+                harness: Some("agy".to_string()),
+                conversation_id: Some("conv-1".to_string()),
+                user_renamed: false,
+                layout: None,
+                panes: vec![],
+            }],
+        };
+
+        let res_guard =
+            write_session_snapshot_with_options(&file_path, &conf_single, false).unwrap();
+        assert!(
+            !res_guard,
+            "Passive save must block shrink to single window"
+        );
+        assert!(bak_path.exists(), "Backup must be created");
+
+        // Verify file_path still has 2 windows
+        let current: SessionSnapshot =
+            serde_json::from_str(&fs::read_to_string(&file_path).unwrap()).unwrap();
+        assert_eq!(current.windows.len(), 2);
+
+        // Verify bak_path has 2 windows
+        let bak_snap: SessionSnapshot =
+            serde_json::from_str(&fs::read_to_string(&bak_path).unwrap()).unwrap();
+        assert_eq!(bak_snap.windows.len(), 2);
+
+        // 3. Explicit save shrinking to single window (allow_shrink_to_single = true)
+        let res_explicit =
+            write_session_snapshot_with_options(&file_path, &conf_single, true).unwrap();
+        assert!(
+            res_explicit,
+            "Explicit save must allow shrink to single window"
+        );
+        let current_single: SessionSnapshot =
+            serde_json::from_str(&fs::read_to_string(&file_path).unwrap()).unwrap();
+        assert_eq!(current_single.windows.len(), 1);
+
+        // Verify bak_path STILL has 2 windows (it backed up the 2-window file before shrinking)
+        let bak_snap2: SessionSnapshot =
+            serde_json::from_str(&fs::read_to_string(&bak_path).unwrap()).unwrap();
+        assert_eq!(bak_snap2.windows.len(), 2);
+
+        // 4. Repeated 1-window saves (passive or explicit) must NOT clobber the 2-window .json.bak
+        let another_single = SessionSnapshot {
+            project: "my-proj".to_string(),
+            session_name: "agy-my-proj".to_string(),
+            timestamp: 3000,
+            name: None,
+            windows: vec![WindowSnapshot {
+                index: 1,
+                name: "tab-1-updated".to_string(),
+                harness: Some("agy".to_string()),
+                conversation_id: Some("conv-1".to_string()),
+                user_renamed: false,
+                layout: None,
+                panes: vec![],
+            }],
+        };
+
+        let res_repeat =
+            write_session_snapshot_with_options(&file_path, &another_single, true).unwrap();
+        assert!(res_repeat);
+
+        // .json has updated single window
+        let current_updated: SessionSnapshot =
+            serde_json::from_str(&fs::read_to_string(&file_path).unwrap()).unwrap();
+        assert_eq!(current_updated.windows[0].name, "tab-1-updated");
+
+        // BUT .json.bak MUST STILL PRESERVE the 2-window layout!
+        let bak_snap3: SessionSnapshot =
+            serde_json::from_str(&fs::read_to_string(&bak_path).unwrap()).unwrap();
+        assert_eq!(
+            bak_snap3.windows.len(),
+            2,
+            ".json.bak must NOT be overwritten by subsequent 1-window saves"
+        );
+    }
+
+    #[test]
+    fn test_pane_snapshot_backward_compatibility() {
+        // Legacy JSON without conversation_id
+        let legacy_json = r#"{
+            "index": 0,
+            "path": "/home/user/project",
+            "command": "zsh",
+            "harness": "agy"
+        }"#;
+
+        let pane: PaneSnapshot =
+            serde_json::from_str(legacy_json).expect("deserializes legacy pane");
+        assert_eq!(pane.index, 0);
+        assert_eq!(pane.path, "/home/user/project");
+        assert_eq!(pane.command.as_deref(), Some("zsh"));
+        assert_eq!(pane.harness.as_deref(), Some("agy"));
+        assert_eq!(pane.conversation_id, None);
+
+        // New JSON with conversation_id
+        let new_json = r#"{
+            "index": 1,
+            "path": "/home/user/project",
+            "command": null,
+            "harness": "claude",
+            "conversation_id": "conv-456"
+        }"#;
+
+        let pane_new: PaneSnapshot = serde_json::from_str(new_json).expect("deserializes new pane");
+        assert_eq!(pane_new.conversation_id.as_deref(), Some("conv-456"));
+    }
+
+    #[test]
+    fn test_build_pane_command_variants() {
+        let win = WindowSnapshot {
+            index: 1,
+            name: "test-win".to_string(),
+            harness: Some("agy".to_string()),
+            conversation_id: Some("win-conv-id".to_string()),
+            user_renamed: false,
+            layout: None,
+            panes: vec![],
+        };
+
+        // 1. AI harness pane with conversation_id
+        let pane_ai_cid = PaneSnapshot {
+            index: 0,
+            path: "/path".to_string(),
+            command: None,
+            harness: Some("claude".to_string()),
+            conversation_id: Some("pane-conv-id".to_string()),
+        };
+        let cmd = build_pane_command("my-proj", &win, &pane_ai_cid);
+        assert_eq!(
+            cmd.as_deref(),
+            Some("hx run -H claude --project 'my-proj' --conversation 'pane-conv-id'")
+        );
+
+        // 2. AI harness pane without conversation_id
+        let pane_ai_no_cid = PaneSnapshot {
+            index: 1,
+            path: "/path".to_string(),
+            command: None,
+            harness: Some("agy".to_string()),
+            conversation_id: None,
+        };
+        let multi_pane_win = WindowSnapshot {
+            index: 1,
+            name: "test-win".to_string(),
+            harness: Some("agy".to_string()),
+            conversation_id: Some("win-conv-id".to_string()),
+            user_renamed: false,
+            layout: None,
+            panes: vec![pane_ai_cid.clone(), pane_ai_no_cid.clone()],
+        };
+        let cmd2 = build_pane_command("my-proj", &multi_pane_win, &pane_ai_no_cid);
+        assert_eq!(cmd2.as_deref(), Some("hx run -H agy --project 'my-proj'"));
+
+        // 3. "term" pane running "claude"
+        let pane_term_claude = PaneSnapshot {
+            index: 2,
+            path: "/path".to_string(),
+            command: Some("claude".to_string()),
+            harness: Some("term".to_string()),
+            conversation_id: None,
+        };
+        let cmd3 = build_pane_command("my-proj", &multi_pane_win, &pane_term_claude);
+        assert_eq!(
+            cmd3.as_deref(),
+            Some("hx run -H claude --project 'my-proj'")
+        );
+
+        // 4. "term" pane running "zsh" -> returns None
+        let pane_term_zsh = PaneSnapshot {
+            index: 3,
+            path: "/path".to_string(),
+            command: Some("zsh".to_string()),
+            harness: Some("term".to_string()),
+            conversation_id: None,
+        };
+        let cmd4 = build_pane_command("my-proj", &multi_pane_win, &pane_term_zsh);
+        assert_eq!(cmd4, None);
     }
 }

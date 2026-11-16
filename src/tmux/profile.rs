@@ -20,14 +20,26 @@ impl TmuxProfile {
         let mut lines = vec![
             "# hx dynamic tmux configuration".to_string(),
             "set -g default-terminal \"tmux-256color\"".to_string(),
-            "set -ga terminal-overrides \",*256col*:Tc\"".to_string(),
-            "set -ga terminal-features \",xterm-ghostty:RGB:sync:cstyle:ccolour\"".to_string(),
+        ];
+
+        if config.tmux.truecolor {
+            lines.push("set -ga terminal-overrides \",*:Tc\"".to_string());
+            lines.push("set -as terminal-features \",*:RGB\"".to_string());
+            lines.push(
+                "set -ga terminal-features \",xterm-ghostty:sync:cstyle:ccolour\"".to_string(),
+            );
+        }
+        for ov in &config.tmux.terminal_overrides {
+            if !ov.trim().is_empty() {
+                lines.push(format!("set -ga terminal-overrides \"{}\"", ov.trim()));
+            }
+        }
+
+        lines.extend([
             "set -s escape-time 0".to_string(),
             "set -g focus-events on".to_string(),
             "set-hook -g pane-focus-in \"set-option -w @alert 0; set-option -w @external_sync 0\""
                 .to_string(),
-            "set-hook -g client-detached \"run-shell 'hx reload'\"".to_string(),
-            "set-hook -g window-unlinked \"run-shell 'hx reload'\"".to_string(),
             "set -g mouse on".to_string(),
             "set -g base-index 1".to_string(),
             "setw -g pane-base-index 1".to_string(),
@@ -39,7 +51,7 @@ impl TmuxProfile {
             "set -g bell-action other".to_string(),
             "setw -g window-status-bell-style default".to_string(),
             "setw -g window-status-activity-style default".to_string(),
-        ];
+        ]);
 
         // Status bar layout (inherits terminal background and foreground by default)
         let effective_position =
@@ -227,6 +239,9 @@ impl TmuxProfile {
         lines.push(
             "bind r command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\"".to_string(),
         );
+        lines.push(
+            "bind , command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\"".to_string(),
+        );
         lines.push("bind R run-shell \"hx restart\"".to_string());
 
         lines.push("bind d detach-client".to_string());
@@ -301,6 +316,9 @@ impl TmuxProfile {
 
             lines.push(
                 "bind к command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\"".to_string(),
+            );
+            lines.push(
+                "bind б command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\"".to_string(),
             );
             lines.push("bind К run-shell \"hx restart\"".to_string());
 
@@ -431,8 +449,8 @@ mod tests {
         assert!(content.contains(
             "set-hook -g pane-focus-in \"set-option -w @alert 0; set-option -w @external_sync 0\""
         ));
-        assert!(content.contains("set-hook -g client-detached \"run-shell 'hx reload'\""));
-        assert!(content.contains("set-hook -g window-unlinked \"run-shell 'hx reload'\""));
+        assert!(!content.contains("client-detached"));
+        assert!(!content.contains("window-unlinked"));
         let expected_win_fmt = "setw -g window-status-format \"#{?#{@external_sync},#[fg=colour39]#[bg=colour237]#[bold] #I #{?#{||:#{window_bell_flag},#{@alert}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour39]#[bg=colour237],}#{?#{@remote_control},󰢹 ,󰛌 }#{=22:window_name}#[range=user|close:#{window_id}] 󰅖#[norange] #[default],#[fg=colour250]#[bg=colour237] #I #{?#{||:#{window_bell_flag},#{@alert}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour250]#[bg=colour237],}#{?#{@remote_control},#[fg=colour75]󰢹 #[fg=colour250],}#{=22:window_name}#[range=user|close:#{window_id}] #[fg=colour244]󰅖#[fg=colour250]#[norange] #[default]}\"";
         let expected_current_fmt = "setw -g window-status-current-format \"#[fg=colour234]#[bg=colour73]#[bold] #I #{?#{@remote_control},#[fg=colour234]󰢹 #[fg=colour234],}#{=22:window_name}#[range=user|close:#{window_id}] 󰅖#[norange] #[default]\"";
         let actual_win_fmt = content
@@ -497,6 +515,8 @@ mod tests {
         assert!(content.contains("bind Q if-shell -F '#{>:#{session_windows},1}' { kill-window } { confirm-before -p \"Close final tab #W? (y/n)\" kill-window }"));
         assert!(content
             .contains("bind r command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\""));
+        assert!(content
+            .contains("bind , command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\""));
         assert!(content.contains("bind R run-shell \"hx restart\""));
         assert!(content.contains("bind h display-popup -E -w 75% -h 70% \"hx helper\""));
         assert!(content.contains("bind H display-popup -E -w 75% -h 70% \"hx helper\""));
@@ -540,6 +560,8 @@ mod tests {
         assert!(content.contains("bind Й if-shell -F '#{>:#{session_windows},1}' { kill-window } { confirm-before -p \"Close final tab #W? (y/n)\" kill-window }"));
         assert!(content
             .contains("bind к command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\""));
+        assert!(content
+            .contains("bind б command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\""));
         assert!(content.contains("bind К run-shell \"hx restart\""));
         assert!(content.contains("bind р display-popup -E -w 75% -h 70% \"hx helper\""));
         assert!(content.contains("bind Р display-popup -E -w 75% -h 70% \"hx helper\""));
@@ -581,6 +603,11 @@ mod tests {
         assert!(content.contains("set -g status-left \"#{?#{client_prefix},#[fg=black]#[bg=brightred]#[bold] 󰘳 PREFIX #[default] ,}\""));
         assert!(content.contains("set -g pane-border-status bottom"));
         assert!(content.contains("set -g pane-border-format"));
+        assert!(content.contains("set -ga terminal-overrides \",*:Tc\""));
+        assert!(content.contains("set -as terminal-features \",*:RGB\""));
+        assert!(
+            content.contains("set -ga terminal-features \",xterm-ghostty:sync:cstyle:ccolour\"")
+        );
     }
 
     #[test]
@@ -604,6 +631,9 @@ mod tests {
         assert!(content.contains("bind C-a send-prefix"));
         assert!(!content.contains("bind и display-popup"));
         assert!(!content.contains("bind с new-window"));
+        assert!(!content.contains("bind б command-prompt"));
+        assert!(content
+            .contains("bind , command-prompt -I \"#W\" \"run-shell 'hx rename \\\"%%\\\"'\""));
     }
 
     #[test]
@@ -660,5 +690,27 @@ mod tests {
         let content = TmuxProfile::render_content(&config);
         assert!(content.contains("set -g pane-border-status off"));
         assert!(!content.contains("set -g pane-border-format"));
+    }
+
+    #[test]
+    fn test_profile_truecolor_disabled() {
+        let mut config = Config::default();
+        config.tmux.truecolor = false;
+        let content = TmuxProfile::render_content(&config);
+
+        assert!(!content.contains("set -ga terminal-overrides \",*:Tc\""));
+        assert!(!content.contains("set -as terminal-features \",*:RGB\""));
+        assert!(!content.contains("xterm-ghostty:sync:cstyle:ccolour"));
+    }
+
+    #[test]
+    fn test_profile_custom_terminal_overrides() {
+        let mut config = Config::default();
+        config.tmux.terminal_overrides =
+            vec![",xterm*:XT".to_string(), "screen*:title".to_string()];
+        let content = TmuxProfile::render_content(&config);
+
+        assert!(content.contains("set -ga terminal-overrides \",xterm*:XT\""));
+        assert!(content.contains("set -ga terminal-overrides \"screen*:title\""));
     }
 }
