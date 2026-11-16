@@ -1,35 +1,48 @@
+## [0.8.8] - 2026-11-16
+
+### 🐛 Bug Fixes
+
+- *(tmux)* Ensure bell alert icon only is colored without background inversion
+- *(session)* Prevent session clobber, restore panes, preserve snapshots
 ## [0.8.7] - 2026-11-12
 
 ### 🚀 Features
 
-- Harness-agnostic tab alerts: remove `@running`, `@agy_running`, and `@claude_running` window options in favor of tmux native `window_activity_flag` with alert bell icon (`󰂞`)
-- Streamline hooks: prune `hx hook` from Claude Code `settings.json` and remove `PreInvocation` from Antigravity `hooks.json`, keeping only `Stop: hx hook` for title synchronization
+- *(tmux)* Harness-agnostic window activity bell indicator and monitoring
+- *(tmux)* Quiet turn-completion amber bell alert without tab background styling
 
 ### 🐛 Bug Fixes
 
-- *(tmux)* Enable `monitor-activity on`, `visual-activity off`, `monitor-bell on`, and `activity-action other` in tmux profile and `hx.conf` so background tab output triggers activity alerts reliably
+- *(ci)* Update release workflow binary targets to hx and fix cargo fmt
 
+### 📚 Documentation
+
+- Update README and configuration to reflect v0.8.7 features and activity alerts
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.8.7
 ## [0.8.6] - 2026-11-11
 
 ### 🚀 Features
 
-- Rebrand binary and CLI from `ax` to `hx` (Harness Multiplexor) across all entry points, configurations, and docs
+- Rebrand ax to hx (Harness Multiplexor)
 
 ### 🐛 Bug Fixes
 
-- *(remote-control)* Gate remote-control instance checks and flags strictly to the Antigravity (`agy`) harness
-- *(remote-control)* Prevent non-agy tabs (terminal, claude, opencode) from evaluating single-instance remote-control gating or printing false-positive warnings
-- *(remote-control)* Auto-heal stale `@remote_control` window options on non-agy windows in tmux
+- *(remote-control)* Gate remote-control checks strictly to antigravity harness
 
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.8.6
 ## [0.8.5] - 2026-11-10
 
 ### 🚀 Features
 
-- In-place harness restart command across ax, tmux, claude, and opencode (`ax restart`, Ctrl+Space S, right-click tab menu)
-- Interactive session history navigator modal and configurable launch restore mode
-- Resilient session restoration, snapshot clobber protection, and Claude Code `--resume` session parsing
-- Claude Code running & completion indicator parity via `UserPromptSubmit` and `Stop` hooks
-- Safe hook installation merging hooks into `~/.claude/settings.json` and `~/.gemini/config/hooks.json`
+- Resilient session restoration, session subcommand alias, snapshot clobber guard, and claude resume
+- Session history snapshots, interactive TUI navigator, and configurable launch restore
+- In-place harness restart command across ax, tmux, claude, and opencode
+- Safe hook installation, Claude indicator parity, and core fixes
 
 ### 🐛 Bug Fixes
 
@@ -38,48 +51,49 @@
 ### 🎨 Styling
 
 - *(ci)* Resolve clippy warnings and format codebase with rustfmt
-
 ## [0.8.4] - 2026-11-05
 
 ### 🚀 Features
 
-- Branch ahead/behind telemetry in pane border statusline (`ax git-status`)
-
+- Branch ahead/behind telemetry in pane border statusline
 ## [0.8.3] - 2026-11-05
 
 ### 🚀 Features
 
-- Bidirectional tab renaming synchronization and multi-harness session switcher (`ax rename`, multi-harness discovery)
-
+- Bidirectional tab renaming synchronization and multi-harness session switcher
 ## [0.8.2] - 2026-11-05
 
 ### 🚀 Features
 
-- Session restoration precedence, tab title preservation, per-pane harness telemetry, and `ax restore` command
-
+- Session restoration precedence, tab title preservation, per-pane harness telemetry, and ax restore command
 ## [0.8.1] - 2026-11-05
 
 ### 🚀 Features
 
-- Global harness flag (`--harness`), dynamic attach tab selection, and consolidation of `dga`/`dgc`/`dgo` into `ax`
-
+- Global harness flag, dynamic attach tab selection, and dga/dgc/dgo consolidation
 ## [0.8.0] - 2026-11-04
 
 ### 🚀 Features
 
-- Tab joining & unsplitting (`ax join`, `ax unsplit`), layout persistence, and slot 2 indicator refinement
-
+- Tab joining & unsplitting, layout persistence, and slot 2 indicator refinement
 ## [0.7.1] - 2026-11-04
 
 ### 🚀 Features
 
-- Dynamic harness telemetry, per-tab running indicators, and full-width tab formatting
-
+- Dynamic harness telemetry, per-tab running indicators, and full-width tabs
 ## [0.7.0] - 2026-11-03
 
 ### 🚀 Features
 
 - Evolve into pluggable multi-harness multiplexor and rebrand to ax
+
+### 🐛 Bug Fixes
+
+- Resolve clippy warnings, formatting, and release workflow packaging
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.7.0
 ## [0.6.2] - 2026-10-29
 
 ### 🐛 Bug Fixes
