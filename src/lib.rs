@@ -2141,6 +2141,62 @@ pub fn run_hook_input(input: &str, _running: Option<&str>, _start: bool) -> Resu
     run_hook_core(input, _running, _start, None)
 }
 
+/// Fields hx reads from a harness hook's JSON payload.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HookPayload {
+    pub conv_id: Option<String>,
+    pub prompt: Option<String>,
+    pub event: String,
+    pub is_subagent: bool,
+}
+
+/// Parse Antigravity, Claude Code and Hermes Agent hook payloads.
+///
+/// Hermes nests the prompt under `extra.user_message` and names the end of a turn
+/// `post_llm_call`, which is reported here as `stop`.
+pub fn parse_hook_payload(input: &str) -> HookPayload {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(input) else {
+        return HookPayload::default();
+    };
+    let text = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let extra = val.get("extra");
+
+    let event = text(
+        val.get("hookEventName")
+            .or_else(|| val.get("hook_event_name"))
+            .or_else(|| val.get("event")),
+    )
+    .unwrap_or_default();
+
+    HookPayload {
+        conv_id: text(
+            val.get("conversationId")
+                .or_else(|| val.get("conversation_id"))
+                .or_else(|| val.get("sessionId"))
+                .or_else(|| val.get("session_id")),
+        ),
+        prompt: text(
+            val.get("prompt")
+                .or_else(|| val.get("userPrompt"))
+                .or_else(|| extra.and_then(|e| e.get("user_message"))),
+        ),
+        event: if event == "post_llm_call" {
+            "stop".to_string()
+        } else {
+            event
+        },
+        is_subagent: extra
+            .and_then(|e| e.get("platform"))
+            .and_then(|v| v.as_str())
+            == Some("subagent"),
+    }
+}
+
 /// Core hook execution accepting input string and optional target pane or window override
 pub fn run_hook_core(
     input: &str,
@@ -2148,35 +2204,18 @@ pub fn run_hook_core(
     _start: bool,
     target_pane_or_win: Option<&str>,
 ) -> Result<()> {
-    let parsed_val: Option<serde_json::Value> = serde_json::from_str(input).ok();
+    let HookPayload {
+        conv_id,
+        prompt,
+        event: hook_event_name,
+        is_subagent,
+    } = parse_hook_payload(input);
 
-    let conv_id = parsed_val.as_ref().and_then(|val| {
-        val.get("conversationId")
-            .or_else(|| val.get("conversation_id"))
-            .or_else(|| val.get("sessionId"))
-            .or_else(|| val.get("session_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
-
-    let prompt = parsed_val.as_ref().and_then(|val| {
-        val.get("prompt")
-            .or_else(|| val.get("userPrompt"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
-
-    let hook_event_name = parsed_val
-        .as_ref()
-        .and_then(|val| {
-            val.get("hookEventName")
-                .or_else(|| val.get("event"))
-                .and_then(|v| v.as_str())
-        })
-        .unwrap_or_default()
-        .to_string();
+    // Subagent turns share the parent's pane and must not rebind or rename its tab.
+    if is_subagent {
+        println!("{{}}");
+        return Ok(());
+    }
 
     // Target window resolution:
     // 0. Explicit target pane or window override (if provided)
@@ -3422,13 +3461,60 @@ pub fn ensure_claude_hooks_installed() -> Result<PathBuf> {
     ensure_claude_hooks_installed_at(&settings_path)
 }
 
-/// CLI command to install hx lifecycle hook to ~/.gemini/config/hooks.json and ~/.claude/settings.json
+/// Whether the `hermes` CLI is available on PATH.
+fn which_hermes() -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join("hermes").is_file()))
+}
+
+/// Register `hx hook` for Hermes Agent turns through `hermes config`, which owns its YAML.
+///
+/// An event that already has other hooks is left alone and reported as an error.
+pub fn ensure_hermes_hooks_installed() -> Result<()> {
+    for event in ["pre_llm_call", "post_llm_call"] {
+        let key = format!("hooks.{event}");
+        let current = Command::new("hermes")
+            .args(["config", "get", "--json", &key])
+            .output()?;
+        let current = String::from_utf8_lossy(&current.stdout);
+        let current = current.trim();
+        if current.contains("hx hook") {
+            continue;
+        }
+        if !matches!(current, "" | "null" | "[]") {
+            anyhow::bail!("{key} already has hooks; add `command: hx hook` to it by hand");
+        }
+        let status = Command::new("hermes")
+            .args([
+                "config",
+                "set",
+                &key,
+                r#"[{"command": "hx hook", "timeout": 5}]"#,
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("`hermes config set {key}` failed");
+        }
+    }
+    Ok(())
+}
+
+/// CLI command to install hx lifecycle hook to ~/.gemini/config/hooks.json ~/.claude/settings.json and Hermes Agent
 pub fn run_install() -> Result<()> {
     let hook_path = ensure_hook_installed()?;
     println!("Installed hx hook to {}", hook_path.display());
     match ensure_claude_hooks_installed() {
         Ok(claude_path) => println!("Installed hx Claude hooks to {}", claude_path.display()),
         Err(e) => eprintln!("Warning: failed to install Claude hooks: {}", e),
+    }
+    if which_hermes() {
+        match ensure_hermes_hooks_installed() {
+            Ok(()) => {
+                println!("Installed hx Hermes hooks (approve them on the next `hermes` start)")
+            }
+            Err(e) => eprintln!("Warning: failed to install Hermes hooks: {}", e),
+        }
     }
     Ok(())
 }
@@ -4048,5 +4134,39 @@ mod tests {
             "Refactor auth"
         );
         assert_eq!(derive_title_from_prompt(""), "new");
+    }
+}
+
+#[cfg(test)]
+mod hook_payload_tests {
+    use super::parse_hook_payload;
+
+    #[test]
+    fn hermes_prompt_and_turn_end_are_read() {
+        let pre = parse_hook_payload(
+            r#"{"hook_event_name":"pre_llm_call","session_id":"s1","extra":{"user_message":"fix it","platform":"cli"}}"#,
+        );
+        assert_eq!(pre.conv_id.as_deref(), Some("s1"));
+        assert_eq!(pre.prompt.as_deref(), Some("fix it"));
+        assert_eq!(pre.event, "pre_llm_call");
+        assert!(!pre.is_subagent);
+
+        let post = parse_hook_payload(r#"{"hook_event_name":"post_llm_call","session_id":"s1"}"#);
+        assert_eq!(post.event, "stop");
+    }
+
+    #[test]
+    fn hermes_subagent_turns_are_flagged() {
+        let p = parse_hook_payload(r#"{"session_id":"c","extra":{"platform":"subagent"}}"#);
+        assert!(p.is_subagent);
+    }
+
+    #[test]
+    fn claude_prompt_submit_is_not_a_stop() {
+        let p = parse_hook_payload(
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","prompt":"hi"}"#,
+        );
+        assert_eq!(p.event, "UserPromptSubmit");
+        assert_eq!(p.prompt.as_deref(), Some("hi"));
     }
 }

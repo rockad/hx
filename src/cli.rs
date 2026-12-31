@@ -192,7 +192,7 @@ pub enum Commands {
         path: Option<PathBuf>,
     },
 
-    /// Install or update hx lifecycle hooks in Antigravity and Claude Code configuration
+    /// Install or update hx lifecycle hooks in Antigravity, Claude Code and Hermes Agent configuration
     #[command(alias = "setup")]
     Install,
 }

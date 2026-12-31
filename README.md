@@ -157,7 +157,7 @@ Commands:
   restart       Restart the harness running in the active (or target) pane in-place
   rename        Rename active tab and synchronize title to backing harness conversation
   git-status    Output git branch and ahead/behind status formatted for tmux pane border
-  install       Install or update hx lifecycle hooks in Antigravity and Claude Code configuration
+  install       Install or update hx lifecycle hooks in Antigravity, Claude Code and Hermes Agent configuration
   help          Print help
 
 Options:
@@ -181,6 +181,7 @@ Options:
 - **Hook Lifecycle (`hx install`)**:
   - **Google Antigravity (`~/.gemini/config/hooks.json`)**: Configures a lightweight `Stop` hook (`hx hook`) to dynamically update tmux tab titles from SQLite conversation summaries when turns conclude.
   - **Claude Code (`~/.claude/settings.json`)**: Clean zero-hook operation. Claude Code runs without process spawning overhead, relying entirely on tmux native activity detection.
+  - **Hermes Agent (`~/.hermes/config.yaml`)**: Registers `hx hook` on `pre_llm_call` (tab naming and session binding) and `post_llm_call` (turn-finished alert) through `hermes config set`. Subagent turns are ignored. Hermes asks you to approve each hook on its next interactive start.
   - Run `hx install` at any time to verify and configure hooks.
 
 ---
