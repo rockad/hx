@@ -8,7 +8,7 @@ use std::path::PathBuf;
     version,
     disable_version_flag = true,
     about = "Terminal cockpit & multi-harness multiplexor for AI coding agents",
-    long_about = "A high-performance terminal multiplexer workspace manager for AI coding agents (Google Antigravity, Claude Code, OpenCode, Codex). Provides multi-turn tab navigation, instant window naming, and rich session search inside tmux."
+    long_about = "A high-performance terminal multiplexer workspace manager for AI coding agents (Google Antigravity, Claude Code, OpenCode, Codex, Hermes Agent). Provides multi-turn tab navigation, instant window naming, and rich session search inside tmux."
 )]
 pub struct Cli {
     /// Print version information
@@ -31,7 +31,7 @@ pub struct Cli {
     #[arg(long = "remote-control", global = true)]
     pub remote_control: bool,
 
-    /// Override agent harness (e.g. agy, claude, opencode, codex, term)
+    /// Override agent harness (e.g. agy, claude, opencode, codex, hermes, term)
     #[arg(short = 'H', long = "harness", global = true)]
     pub harness: Option<String>,
 
@@ -82,7 +82,7 @@ pub enum Commands {
         #[arg(short = 'n', long = "name")]
         name: Option<String>,
 
-        /// Target agent harness (agy, claude, opencode, codex, term, or custom)
+        /// Target agent harness (agy, claude, opencode, codex, hermes, term, or custom)
         #[arg(short = 'H', long = "harness", default_value = "agy")]
         harness: String,
 
@@ -97,7 +97,7 @@ pub enum Commands {
         #[arg(short = 'n', long = "name")]
         name: Option<String>,
 
-        /// Target agent harness (agy, claude, opencode, codex, term, or custom)
+        /// Target agent harness (agy, claude, opencode, codex, hermes, term, or custom)
         #[arg(short = 'H', long = "harness", default_value = "agy")]
         harness: String,
 

@@ -125,6 +125,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &HelperState) {
         "New Antigravity tab (agy)",
     ));
     text_lines.push(shortcut_line(
+        "Ctrl+Space e  /  E  /  у  /  У",
+        "New Hermes Agent tab (hermes)",
+    ));
+    text_lines.push(shortcut_line(
         "Ctrl+Space w  /  ц",
         "New git worktree tab (.worktrees/<branch>)",
     ));

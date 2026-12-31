@@ -29,6 +29,7 @@ pub enum CategoryFilter {
     Antigravity,
     Claude,
     OpenCode,
+    Hermes,
 }
 
 impl CategoryFilter {
@@ -39,6 +40,7 @@ impl CategoryFilter {
             CategoryFilter::Antigravity,
             CategoryFilter::Claude,
             CategoryFilter::OpenCode,
+            CategoryFilter::Hermes,
         ]
     }
 
@@ -49,6 +51,7 @@ impl CategoryFilter {
             CategoryFilter::Antigravity => "󰚩 agy",
             CategoryFilter::Claude => "󰊠 claude",
             CategoryFilter::OpenCode => "󰘐 opencode",
+            CategoryFilter::Hermes => "☤ hermes",
         }
     }
 
@@ -58,17 +61,19 @@ impl CategoryFilter {
             CategoryFilter::OpenTabs => CategoryFilter::Antigravity,
             CategoryFilter::Antigravity => CategoryFilter::Claude,
             CategoryFilter::Claude => CategoryFilter::OpenCode,
-            CategoryFilter::OpenCode => CategoryFilter::All,
+            CategoryFilter::OpenCode => CategoryFilter::Hermes,
+            CategoryFilter::Hermes => CategoryFilter::All,
         }
     }
 
     pub fn prev(&self) -> Self {
         match self {
-            CategoryFilter::All => CategoryFilter::OpenCode,
+            CategoryFilter::All => CategoryFilter::Hermes,
             CategoryFilter::OpenTabs => CategoryFilter::All,
             CategoryFilter::Antigravity => CategoryFilter::OpenTabs,
             CategoryFilter::Claude => CategoryFilter::Antigravity,
             CategoryFilter::OpenCode => CategoryFilter::Claude,
+            CategoryFilter::Hermes => CategoryFilter::OpenCode,
         }
     }
 }
@@ -189,6 +194,12 @@ impl PickerState {
                     }
                     _ => false,
                 },
+                CategoryFilter::Hermes => match &c.kind {
+                    ItemKind::OpenTab { harness, .. } | ItemKind::Historical { harness, .. } => {
+                        *harness == crate::core::AgentHarness::Hermes
+                    }
+                    _ => false,
+                },
             })
             .count()
     }
@@ -231,6 +242,7 @@ impl PickerState {
                     crate::core::AgentHarness::Antigravity => "󰚩 ",
                     crate::core::AgentHarness::ClaudeCode => "󰊠 ",
                     crate::core::AgentHarness::OpenCode => "󰘐 ",
+                    crate::core::AgentHarness::Hermes => "☤ ",
                     crate::core::AgentHarness::PlainTerminal => "> ",
                     _ => "# ",
                 };
@@ -284,6 +296,7 @@ impl PickerState {
                 crate::core::AgentHarness::Antigravity => "󰚩 agy",
                 crate::core::AgentHarness::ClaudeCode => "󰊠 claude",
                 crate::core::AgentHarness::OpenCode => "󰘐 opencode",
+                crate::core::AgentHarness::Hermes => "☤ hermes",
                 crate::core::AgentHarness::PlainTerminal => "term",
                 crate::core::AgentHarness::Codex => "codex",
                 crate::core::AgentHarness::Custom(ref c) => c.as_str(),
@@ -359,6 +372,12 @@ impl PickerState {
                     ItemKind::NewTab => true,
                     ItemKind::OpenTab { harness, .. } | ItemKind::Historical { harness, .. } => {
                         *harness == crate::core::AgentHarness::OpenCode
+                    }
+                },
+                CategoryFilter::Hermes => match &c.kind {
+                    ItemKind::NewTab => true,
+                    ItemKind::OpenTab { harness, .. } | ItemKind::Historical { harness, .. } => {
+                        *harness == crate::core::AgentHarness::Hermes
                     }
                 },
             })
@@ -1339,6 +1358,12 @@ pub fn execute_selection(
                         effective_project, conversation_id
                     )
                 }
+                crate::core::AgentHarness::Hermes => {
+                    format!(
+                        "hx run -H hermes --project '{}' --conversation '{}'",
+                        effective_project, conversation_id
+                    )
+                }
                 crate::core::AgentHarness::PlainTerminal => {
                     format!("hx run -H term --project '{}'", effective_project)
                 }
@@ -1354,6 +1379,7 @@ pub fn execute_selection(
                 crate::core::AgentHarness::Antigravity => "agy",
                 crate::core::AgentHarness::ClaudeCode => "claude",
                 crate::core::AgentHarness::OpenCode => "opencode",
+                crate::core::AgentHarness::Hermes => "hermes",
                 crate::core::AgentHarness::PlainTerminal => "term",
                 crate::core::AgentHarness::Codex => "codex",
                 crate::core::AgentHarness::Custom(ref c) => c.as_str(),

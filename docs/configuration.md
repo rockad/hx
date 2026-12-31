@@ -167,7 +167,7 @@ Define custom agent harnesses directly in `~/.config/hx/config.toml` or as separ
 | **`󰚩`** | `\u{F06A9}` | **Google Antigravity Harness**: Running `agy`. |
 | **`󰊠`** | `\u{F02A0}` | **Claude Code Harness**: Running `claude`. |
 | **`󰘐`** | `\u{F0610}` | **OpenCode Harness**: Running `opencode`. |
-| **`󱚣`** | `\u{F16A3}` | **Codex Harness**: Running `codex`. |
+| **`☤`** | `\u{2624}` | **Hermes Agent Harness**: Running `hermes`. |
 | **``** | `\u{E795}` | **Plain Terminal**: Running `$SHELL`. |
 | **`󰢹`** | `\u{F08B9}` | **Remote Control Session**: Tab was launched with `--remote-control` active. |
 | **`󰛌`** | `\u{F06CC}` | **External Sync / Worktree Sync**: Changes were synced externally. Clears on pane focus (`pane-focus-in`). |

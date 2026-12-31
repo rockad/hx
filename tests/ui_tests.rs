@@ -80,7 +80,7 @@ fn test_palette_modal_render_and_fuzzy_filter() {
     let mut terminal = Terminal::new(backend).unwrap();
     let mut state = PaletteState::new();
 
-    assert_eq!(state.items.len(), 33);
+    assert_eq!(state.items.len(), 34);
 
     terminal
         .draw(|f| palette::render(f, f.area(), &state))
@@ -383,11 +383,24 @@ fn test_picker_category_cycling_and_filtering() {
                 last_modified_epoch: 1000,
             },
         },
+        PickerCandidate {
+            display_label: "Hist 2".to_string(),
+            match_text: "Hist 2 hermes".to_string(),
+            kind: ItemKind::Historical {
+                conversation_id: "conv-4".to_string(),
+                title: "hermes task".to_string(),
+                relative_time: "2m ago".to_string(),
+                project: "hx".to_string(),
+                step_count: 4,
+                harness: AgentHarness::Hermes,
+                last_modified_epoch: 1100,
+            },
+        },
     ];
 
     assert_eq!(state.category, CategoryFilter::All);
     state.filter();
-    assert_eq!(state.filtered_indices.len(), 3);
+    assert_eq!(state.filtered_indices.len(), 4);
 
     // Press Tab -> OpenTabs
     let tab_key = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
@@ -410,8 +423,27 @@ fn test_picker_category_cycling_and_filtering() {
     assert_eq!(state.category, CategoryFilter::OpenCode);
     assert_eq!(state.filtered_indices.len(), 1);
 
-    // Press BackTab -> Claude
+    // Press Tab -> Hermes
+    handle_key(tab_key, &mut state);
+    assert_eq!(state.category, CategoryFilter::Hermes);
+    assert_eq!(state.filtered_indices.len(), 1);
+
+    // Press Tab -> All
+    handle_key(tab_key, &mut state);
+    assert_eq!(state.category, CategoryFilter::All);
+    assert_eq!(state.filtered_indices.len(), 4);
+
+    // Press BackTab -> Hermes
     let backtab_key = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+    handle_key(backtab_key, &mut state);
+    assert_eq!(state.category, CategoryFilter::Hermes);
+    assert_eq!(state.filtered_indices.len(), 1);
+
+    // Press BackTab -> OpenCode
+    handle_key(backtab_key, &mut state);
+    assert_eq!(state.category, CategoryFilter::OpenCode);
+
+    // Press BackTab -> Claude
     handle_key(backtab_key, &mut state);
     assert_eq!(state.category, CategoryFilter::Claude);
 

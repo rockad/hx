@@ -3014,6 +3014,9 @@ pub fn run_restart(target: Option<String>) -> Result<()> {
             _ if cmd_lower.contains("codex") || name_lower.contains("codex") => {
                 crate::core::AgentHarness::Codex
             }
+            _ if cmd_lower.contains("hermes") || name_lower.contains("hermes") => {
+                crate::core::AgentHarness::Hermes
+            }
             _ => crate::core::AgentHarness::PlainTerminal,
         });
     }
@@ -3094,6 +3097,8 @@ pub fn run_restart(target: Option<String>) -> Result<()> {
                     conv_id = crate::core::session::latest_conversation_id(&conn, Some(&project));
                 }
             }
+        } else if harness == crate::core::AgentHarness::Hermes {
+            conv_id = crate::core::harness::latest_hermes_session_id(&project);
         }
     }
 

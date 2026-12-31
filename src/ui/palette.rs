@@ -40,6 +40,7 @@ pub enum PaletteAction {
     ClosePane,
     NewClaudeSession,
     NewAntigravitySession,
+    NewHermesSession,
     MoveTabLeft,
     MoveTabRight,
     ReloadConfig,
@@ -210,6 +211,12 @@ impl PaletteItem {
                 title: "New Antigravity Session",
                 shortcut: "Ctrl+Space n",
                 mnemonic: Some('n'),
+            },
+            PaletteItem {
+                action: PaletteAction::NewHermesSession,
+                title: "New Hermes Agent Session",
+                shortcut: "Ctrl+Space e / у",
+                mnemonic: Some('e'),
             },
             PaletteItem {
                 action: PaletteAction::MoveTabLeft,
@@ -400,6 +407,9 @@ impl PaletteState {
                             || "new".contains(&q)
                             || q == "n"
                             || q == "т"
+                    }
+                    PaletteAction::NewHermesSession => {
+                        "hermes".contains(&q) || "new".contains(&q) || q == "e" || q == "у"
                     }
                     PaletteAction::MoveTabLeft => {
                         "move".contains(&q)
@@ -902,6 +912,16 @@ pub fn execute_action(action: PaletteAction, project: Option<&str>) -> anyhow::R
                     "-n",
                     "+ new",
                     &format!("hx run -H agy --project '{}'", proj),
+                ])
+                .status();
+        }
+        PaletteAction::NewHermesSession => {
+            let _ = Command::new("tmux")
+                .args([
+                    "new-window",
+                    "-n",
+                    "+ new",
+                    &format!("hx run -H hermes --project '{}'", proj),
                 ])
                 .status();
         }

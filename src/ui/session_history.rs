@@ -277,6 +277,7 @@ pub fn render(f: &mut Frame, area: Rect, state: &SessionHistoryState) {
             let h_icon = match win.harness.as_deref() {
                 Some("claude") => "󰊠 claude",
                 Some("opencode") => "󰘐 opencode",
+                Some("hermes") => "☤ hermes",
                 Some("term") => " term",
                 _ => "󰚩 agy",
             };

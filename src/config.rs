@@ -100,6 +100,15 @@ pub struct CustomHarnessConfig {
     pub env: HashMap<String, String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HarnessFile {
+    #[serde(default)]
+    harness: Option<CustomHarnessConfig>,
+    #[serde(default)]
+    harnesses: Option<HashMap<String, CustomHarnessConfig>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartupAction {
@@ -480,14 +489,6 @@ impl Config {
                         let p = entry.path();
                         if p.extension().and_then(|s| s.to_str()) == Some("toml") {
                             if let Ok(content) = fs::read_to_string(&p) {
-                                #[derive(Deserialize)]
-                                struct HarnessFile {
-                                    #[serde(default)]
-                                    harness: Option<CustomHarnessConfig>,
-                                    #[serde(default)]
-                                    harnesses: Option<HashMap<String, CustomHarnessConfig>>,
-                                }
-
                                 if let Ok(file_cfg) = toml::from_str::<HarnessFile>(&content) {
                                     if let Some(map) = file_cfg.harnesses {
                                         for (k, v) in map {
@@ -945,5 +946,44 @@ terminal_overrides = [",xterm*:XT"]
         let migrated_snap =
             fs::read_to_string(target_hx.join("sessions").join("demo.json")).unwrap();
         assert!(migrated_snap.contains("\"demo\""));
+    }
+
+    #[test]
+    fn test_custom_harness_toml_formats() {
+        let bare_toml = r#"
+command = "hermes"
+display_name = "Hermes"
+icon = "H"
+hotkey = "h"
+args = ["--fast"]
+
+[env]
+FOO = "bar"
+"#;
+        assert!(toml::from_str::<HarnessFile>(bare_toml).is_err());
+
+        let bare_cfg: CustomHarnessConfig =
+            toml::from_str(bare_toml).expect("bare custom harness toml parses");
+        assert_eq!(bare_cfg.command.as_deref(), Some("hermes"));
+        assert_eq!(bare_cfg.display_name.as_deref(), Some("Hermes"));
+        assert_eq!(bare_cfg.icon.as_deref(), Some("H"));
+        assert_eq!(bare_cfg.hotkey, Some('h'));
+        assert_eq!(bare_cfg.args, vec!["--fast"]);
+        assert_eq!(bare_cfg.env.get("FOO").map(String::as_str), Some("bar"));
+
+        let table_toml = r#"
+[harnesses.hermes]
+command = "hermes"
+display_name = "Hermes"
+args = ["--fast"]
+"#;
+        let file_cfg: HarnessFile =
+            toml::from_str(table_toml).expect("[harnesses.hermes] parses as HarnessFile");
+        assert!(file_cfg.harness.is_none());
+        let harnesses = file_cfg.harnesses.expect("harnesses map present");
+        let hermes = harnesses.get("hermes").expect("hermes entry present");
+        assert_eq!(hermes.command.as_deref(), Some("hermes"));
+        assert_eq!(hermes.display_name.as_deref(), Some("Hermes"));
+        assert_eq!(hermes.args, vec!["--fast"]);
     }
 }

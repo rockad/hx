@@ -80,7 +80,7 @@ fn test_is_remote_control_active_and_single_instance_gating() {
 fn test_non_agy_harness_remote_control_isolation() {
     use hx::core::harness::{
         AgentHarness, AntigravityDriver, ClaudeCodeDriver, HarnessDriver, HarnessLaunchContext,
-        OpenCodeDriver, TerminalDriver,
+        HermesDriver, OpenCodeDriver, TerminalDriver,
     };
 
     // 1. Antigravity Driver MUST respect remote_control
@@ -166,7 +166,30 @@ fn test_non_agy_harness_remote_control_isolation() {
         "OpenCode driver must never inject agy --remote-control"
     );
 
-    // 5. Verify loose parsing for harnesses
+    // 5. Hermes Driver MUST NOT inject remote_control and passes --resume <id>
+    let hermes_driver = HermesDriver;
+    let ctx_hermes = HarnessLaunchContext {
+        project: "test-proj".to_string(),
+        conversation_id: Some("hermes-conv-42".to_string()),
+        remote_control: true,
+        ..Default::default()
+    };
+    let cmd_hermes = hermes_driver.build_command(&ctx_hermes);
+    let args_hermes: Vec<String> = cmd_hermes
+        .get_args()
+        .map(|s| s.to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !args_hermes.contains(&"--remote-control".to_string()),
+        "Hermes driver must never inject agy --remote-control"
+    );
+    assert_eq!(
+        args_hermes,
+        vec!["--resume".to_string(), "hermes-conv-42".to_string()],
+        "Hermes driver must pass --resume <id> when conversation_id is Some"
+    );
+
+    // 6. Verify loose parsing for harnesses
     assert_eq!(
         AgentHarness::from_str_loose("term"),
         AgentHarness::PlainTerminal
@@ -179,6 +202,7 @@ fn test_non_agy_harness_remote_control_isolation() {
         AgentHarness::from_str_loose("agy"),
         AgentHarness::Antigravity
     );
+    assert_eq!(AgentHarness::from_str_loose("hermes"), AgentHarness::Hermes);
 }
 
 #[test]

@@ -15,6 +15,7 @@ pub enum AgentHarness {
     ClaudeCode,
     OpenCode,
     Codex,
+    Hermes,
     PlainTerminal,
     Custom(String),
 }
@@ -26,6 +27,7 @@ impl AgentHarness {
             Self::ClaudeCode => "claude",
             Self::OpenCode => "opencode",
             Self::Codex => "codex",
+            Self::Hermes => "hermes",
             Self::PlainTerminal => "term",
             Self::Custom(s) => s.as_str(),
         }
@@ -39,6 +41,7 @@ impl AgentHarness {
             "claude" | "claudecode" | "claude-code" => Self::ClaudeCode,
             "opencode" | "open-code" => Self::OpenCode,
             "codex" | "openai" | "openai-codex" => Self::Codex,
+            "hermes" | "hermes-agent" => Self::Hermes,
             "term" | "terminal" | "shell" | "sh" | "bash" | "zsh" => Self::PlainTerminal,
             "" => Self::Antigravity,
             _ => Self::Custom(trimmed.to_string()),
@@ -51,6 +54,7 @@ impl AgentHarness {
             Self::ClaudeCode => "󰊠",
             Self::OpenCode => "󰘐",
             Self::Codex => "󱚣",
+            Self::Hermes => "☤",
             Self::PlainTerminal => "",
             Self::Custom(_) => "󰘑",
         }
@@ -62,6 +66,7 @@ impl AgentHarness {
             Self::ClaudeCode => "claude",
             Self::OpenCode => "opencode",
             Self::Codex => "codex",
+            Self::Hermes => "hermes",
             Self::PlainTerminal => "$SHELL",
             Self::Custom(s) => s.as_str(),
         }
@@ -73,6 +78,7 @@ impl AgentHarness {
             Self::ClaudeCode => Some('c'),
             Self::OpenCode => Some('o'),
             Self::Codex => None,
+            Self::Hermes => Some('e'),
             Self::PlainTerminal => Some('t'),
             Self::Custom(_) => None,
         }
@@ -84,6 +90,7 @@ impl AgentHarness {
             Self::ClaudeCode => Some('с'),
             Self::OpenCode => Some('щ'),
             Self::Codex => None,
+            Self::Hermes => Some('у'),
             Self::PlainTerminal => Some('е'),
             Self::Custom(_) => None,
         }
@@ -298,6 +305,60 @@ impl HarnessDriver for CodexDriver {
     }
 }
 
+/// Harness driver for Nous Research's Hermes Agent CLI (`hermes`).
+#[derive(Debug, Clone, Default)]
+pub struct HermesDriver;
+
+impl HarnessDriver for HermesDriver {
+    fn id(&self) -> &str {
+        "hermes"
+    }
+
+    fn display_name(&self) -> &str {
+        "Hermes Agent"
+    }
+
+    fn icon(&self) -> &str {
+        "☤"
+    }
+
+    fn default_command(&self) -> &str {
+        "hermes"
+    }
+
+    fn default_hotkey(&self) -> Option<char> {
+        Some('e')
+    }
+
+    fn cyrillic_hotkey(&self) -> Option<char> {
+        Some('у')
+    }
+
+    fn build_command(&self, ctx: &HarnessLaunchContext) -> Command {
+        let mut cmd = Command::new("hermes");
+        let mut args = ctx.args.clone();
+        let has_resume = args
+            .iter()
+            .any(|a| a == "--resume" || a == "--continue" || a == "-c");
+        if !has_resume {
+            if let Some(ref cid) = ctx.conversation_id {
+                args.push("--resume".to_string());
+                args.push(cid.clone());
+            } else if ctx.continue_flag {
+                args.push("--continue".to_string());
+            }
+        }
+        cmd.args(&args);
+        if let Some(ref dir) = ctx.workdir {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in &ctx.env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TerminalDriver;
 
@@ -432,6 +493,7 @@ impl HarnessRegistry {
         reg.register(Box::new(ClaudeCodeDriver));
         reg.register(Box::new(OpenCodeDriver));
         reg.register(Box::new(CodexDriver));
+        reg.register(Box::new(HermesDriver));
         reg.register(Box::new(TerminalDriver));
         reg
     }
@@ -536,6 +598,9 @@ pub fn sync_conversation_title(
                     );
                 }
             }
+        }
+        AgentHarness::Hermes => {
+            sync_hermes_title_in_db(&hermes_state_db_path(), conversation_id, title);
         }
         _ => {}
     }
@@ -987,7 +1052,170 @@ impl HarnessHistoryProvider for OpenCodeHistory {
     }
 }
 
-/// Load and merge historical conversations across Antigravity, Claude Code, and OpenCode
+/// Path to Hermes Agent's SQLite state database (`~/.hermes/state.db`).
+pub fn hermes_state_db_path() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".hermes/state.db")
+}
+
+/// Update a Hermes session title in the specified SQLite database.
+pub fn sync_hermes_title_in_db(db_path: &Path, conversation_id: &str, title: &str) {
+    if !db_path.exists() {
+        return;
+    }
+    if let Ok(conn) = rusqlite::Connection::open(db_path) {
+        if crate::core::session::table_exists(&conn, "sessions") {
+            let _ = conn.execute(
+                "UPDATE sessions SET title = ?1, title_source = 'user' WHERE id = ?2;",
+                rusqlite::params![title, conversation_id],
+            );
+        }
+    }
+}
+
+/// Return the most recent active top-level Hermes session ID matching `project` in `db_path`.
+pub fn latest_hermes_session_id_in_db(db_path: &Path, project: &str) -> Option<String> {
+    if !db_path.exists() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    if !crate::core::session::table_exists(&conn, "sessions") {
+        return None;
+    }
+    let filter = format!("%{}%", project);
+    conn.query_row(
+        "SELECT id
+         FROM sessions
+         WHERE parent_session_id IS NULL
+           AND COALESCE(archived, 0) = 0
+           AND COALESCE(hidden, 0) = 0
+           AND (COALESCE(cwd, '') LIKE ?1 OR COALESCE(git_repo_root, '') LIKE ?1 OR COALESCE(project_id, '') = ?2 OR ?3 = '')
+         ORDER BY COALESCE(last_activity_at, ended_at, started_at, 0) DESC
+         LIMIT 1;",
+        rusqlite::params![filter, project, project],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+/// Return the most recent active top-level Hermes session ID matching `project`.
+pub fn latest_hermes_session_id(project: &str) -> Option<String> {
+    latest_hermes_session_id_in_db(&hermes_state_db_path(), project)
+}
+
+/// Load historical Hermes conversations from the specified SQLite database.
+pub fn load_hermes_conversations_from_db(
+    db_path: &Path,
+    scope: ScopeArg,
+    project: &str,
+    limit: usize,
+) -> Vec<HistoricalSession> {
+    let mut items = Vec::new();
+    if !db_path.exists() {
+        return items;
+    }
+    let conn = match rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(_) => return items,
+    };
+    if !crate::core::session::table_exists(&conn, "sessions") {
+        return items;
+    }
+
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<HistoricalSession> {
+        let id: String = row.get(0)?;
+        let title: String = row.get(1)?;
+        let dir: String = row.get(2)?;
+        let pid: String = row.get(3)?;
+        let epoch: i64 = row.get(4)?;
+        let steps: i64 = row.get(5)?;
+        let proj = Path::new(&dir)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&pid)
+            .to_string();
+        let rel_time = crate::core::session::format_relative_time(epoch);
+        Ok(HistoricalSession {
+            harness: AgentHarness::Hermes,
+            conversation_id: id,
+            title,
+            project: proj,
+            timestamp_str: rel_time,
+            last_modified_epoch: epoch,
+            step_count: steps,
+        })
+    };
+
+    if scope == ScopeArg::Global {
+        let sql = "SELECT id,
+                          COALESCE(NULLIF(title, ''), 'Untitled Session'),
+                          COALESCE(NULLIF(git_repo_root, ''), NULLIF(cwd, ''), ''),
+                          COALESCE(NULLIF(project_id, ''), 'main'),
+                          CAST(COALESCE(last_activity_at, ended_at, started_at, 0) AS INTEGER) AS epoch_sec,
+                          COALESCE(message_count, 0)
+                   FROM sessions
+                   WHERE parent_session_id IS NULL
+                     AND COALESCE(archived, 0) = 0
+                     AND COALESCE(hidden, 0) = 0
+                   ORDER BY COALESCE(last_activity_at, ended_at, started_at, 0) DESC
+                   LIMIT ?1;";
+        if let Ok(mut stmt) = conn.prepare(sql) {
+            if let Ok(mapped) = stmt.query_map([limit as i64], map_row) {
+                items.extend(mapped.flatten());
+            }
+        }
+    } else {
+        let filter = format!("%{}%", project);
+        let sql = "SELECT id,
+                          COALESCE(NULLIF(title, ''), 'Untitled Session'),
+                          COALESCE(NULLIF(git_repo_root, ''), NULLIF(cwd, ''), ''),
+                          COALESCE(NULLIF(project_id, ''), 'main'),
+                          CAST(COALESCE(last_activity_at, ended_at, started_at, 0) AS INTEGER) AS epoch_sec,
+                          COALESCE(message_count, 0)
+                   FROM sessions
+                   WHERE parent_session_id IS NULL
+                     AND COALESCE(archived, 0) = 0
+                     AND COALESCE(hidden, 0) = 0
+                     AND (COALESCE(cwd, '') LIKE ?1 OR COALESCE(git_repo_root, '') LIKE ?1 OR COALESCE(project_id, '') = ?2 OR ?3 = '')
+                   ORDER BY COALESCE(last_activity_at, ended_at, started_at, 0) DESC
+                   LIMIT ?4;";
+        if let Ok(mut stmt) = conn.prepare(sql) {
+            if let Ok(mapped) = stmt.query_map(
+                rusqlite::params![filter, project, project, limit as i64],
+                map_row,
+            ) {
+                items.extend(mapped.flatten());
+            }
+        }
+    }
+
+    items
+}
+
+/// History provider reading top-level sessions from `~/.hermes/state.db`.
+pub struct HermesHistory;
+
+impl HarnessHistoryProvider for HermesHistory {
+    fn load_conversations(
+        &self,
+        scope: ScopeArg,
+        project: &str,
+        limit: usize,
+    ) -> Vec<HistoricalSession> {
+        load_hermes_conversations_from_db(&hermes_state_db_path(), scope, project, limit)
+    }
+}
+
+/// Load and merge historical conversations across Antigravity, Claude Code, OpenCode, and Hermes
 pub fn load_all_historical_sessions(
     scope: ScopeArg,
     project: &str,
@@ -1003,6 +1231,9 @@ pub fn load_all_historical_sessions(
 
     let opencode = OpenCodeHistory;
     all.extend(opencode.load_conversations(scope, project, limit));
+
+    let hermes = HermesHistory;
+    all.extend(hermes.load_conversations(scope, project, limit));
 
     all.sort_by_key(|a| std::cmp::Reverse(a.last_modified_epoch));
     all.truncate(limit);
@@ -1045,6 +1276,11 @@ mod tests {
         );
         assert_eq!(AgentHarness::from_str_loose("codex"), AgentHarness::Codex);
         assert_eq!(AgentHarness::from_str_loose("openai"), AgentHarness::Codex);
+        assert_eq!(AgentHarness::from_str_loose("hermes"), AgentHarness::Hermes);
+        assert_eq!(
+            AgentHarness::from_str_loose("hermes-agent"),
+            AgentHarness::Hermes
+        );
         assert_eq!(
             AgentHarness::from_str_loose("term"),
             AgentHarness::PlainTerminal
@@ -1066,6 +1302,7 @@ mod tests {
         assert_eq!(AgentHarness::ClaudeCode.as_str(), "claude");
         assert_eq!(AgentHarness::OpenCode.as_str(), "opencode");
         assert_eq!(AgentHarness::Codex.as_str(), "codex");
+        assert_eq!(AgentHarness::Hermes.as_str(), "hermes");
         assert_eq!(AgentHarness::PlainTerminal.as_str(), "term");
         assert_eq!(
             AgentHarness::Custom("my-bot".to_string()).as_str(),
@@ -1079,6 +1316,7 @@ mod tests {
         assert_eq!(AgentHarness::ClaudeCode.icon(), "󰊠");
         assert_eq!(AgentHarness::OpenCode.icon(), "󰘐");
         assert_eq!(AgentHarness::Codex.icon(), "󱚣");
+        assert_eq!(AgentHarness::Hermes.icon(), "☤");
         assert_eq!(AgentHarness::PlainTerminal.icon(), "");
         assert_eq!(AgentHarness::Custom("custom".to_string()).icon(), "󰘑");
 
@@ -1086,6 +1324,7 @@ mod tests {
         assert_eq!(AgentHarness::ClaudeCode.default_command(), "claude");
         assert_eq!(AgentHarness::OpenCode.default_command(), "opencode");
         assert_eq!(AgentHarness::Codex.default_command(), "codex");
+        assert_eq!(AgentHarness::Hermes.default_command(), "hermes");
         assert_eq!(AgentHarness::PlainTerminal.default_command(), "$SHELL");
         assert_eq!(
             AgentHarness::Custom("tool".to_string()).default_command(),
@@ -1096,6 +1335,7 @@ mod tests {
         assert_eq!(AgentHarness::ClaudeCode.default_hotkey(), Some('c'));
         assert_eq!(AgentHarness::OpenCode.default_hotkey(), Some('o'));
         assert_eq!(AgentHarness::Codex.default_hotkey(), None);
+        assert_eq!(AgentHarness::Hermes.default_hotkey(), Some('e'));
         assert_eq!(AgentHarness::PlainTerminal.default_hotkey(), Some('t'));
         assert_eq!(
             AgentHarness::Custom("bot".to_string()).default_hotkey(),
@@ -1106,6 +1346,7 @@ mod tests {
         assert_eq!(AgentHarness::ClaudeCode.cyrillic_hotkey(), Some('с'));
         assert_eq!(AgentHarness::OpenCode.cyrillic_hotkey(), Some('щ'));
         assert_eq!(AgentHarness::Codex.cyrillic_hotkey(), None);
+        assert_eq!(AgentHarness::Hermes.cyrillic_hotkey(), Some('у'));
         assert_eq!(AgentHarness::PlainTerminal.cyrillic_hotkey(), Some('е'));
         assert_eq!(
             AgentHarness::Custom("bot".to_string()).cyrillic_hotkey(),
@@ -1120,6 +1361,7 @@ mod tests {
         assert!(registry.get("claude").is_some());
         assert!(registry.get("opencode").is_some());
         assert!(registry.get("codex").is_some());
+        assert!(registry.get("hermes").is_some());
         assert!(registry.get("term").is_some());
         assert!(registry.get("nonexistent").is_none());
 
@@ -1212,5 +1454,124 @@ mod tests {
             .map(|s| s.to_string_lossy().to_string())
             .collect();
         assert_eq!(args, vec!["-r"]);
+    }
+
+    #[test]
+    fn test_hermes_driver_build_command_resume_and_continue() {
+        let driver = HermesDriver;
+        assert_eq!(driver.id(), "hermes");
+        assert_eq!(driver.icon(), "☤");
+        assert_eq!(driver.default_hotkey(), Some('e'));
+        assert_eq!(driver.cyrillic_hotkey(), Some('у'));
+
+        // 1. With conversation_id
+        let ctx_cid = HarnessLaunchContext {
+            conversation_id: Some("local-abc-123".to_string()),
+            ..Default::default()
+        };
+        let cmd = driver.build_command(&ctx_cid);
+        assert_eq!(cmd.get_program(), "hermes");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["--resume", "local-abc-123"]);
+
+        // 2. With continue_flag
+        let ctx_cont = HarnessLaunchContext {
+            continue_flag: true,
+            ..Default::default()
+        };
+        let cmd = driver.build_command(&ctx_cont);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["--continue"]);
+
+        // 3. Existing --resume or -c in args prevents duplicate flag
+        let ctx_existing = HarnessLaunchContext {
+            conversation_id: Some("local-abc-123".to_string()),
+            args: vec!["-c".to_string()],
+            ..Default::default()
+        };
+        let cmd = driver.build_command(&ctx_existing);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["-c"]);
+    }
+
+    #[test]
+    fn test_hermes_sqlite_history_lookup_and_title_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                parent_session_id TEXT,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                last_activity_at REAL,
+                message_count INTEGER DEFAULT 0,
+                cwd TEXT,
+                git_repo_root TEXT,
+                project_id TEXT,
+                title TEXT,
+                title_source TEXT,
+                archived INTEGER DEFAULT 0,
+                hidden INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO sessions (id, source, parent_session_id, started_at, last_activity_at, message_count, cwd, git_repo_root, project_id, title, title_source, archived, hidden)
+             VALUES (?1, 'local', NULL, 1700000100.5, 1700000200.9, 4, '/home/rockad/projects/hx', NULL, NULL, 'Fix tmux bindings', 'llm', 0, 0);",
+            ["hermes-hx-1"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, source, parent_session_id, started_at, last_activity_at, message_count, cwd, git_repo_root, project_id, title, archived, hidden)
+             VALUES (?1, 'local', NULL, 1700000300.0, NULL, 2, '/home/rockad/projects/other', '/home/rockad/projects/other', NULL, '', 0, 0);",
+            ["hermes-other-1"],
+        )
+        .unwrap();
+        // Child, archived, and hidden sessions must be excluded
+        conn.execute(
+            "INSERT INTO sessions (id, source, parent_session_id, started_at, last_activity_at, message_count, cwd, title, archived, hidden)
+             VALUES ('hermes-child', 'local', 'hermes-hx-1', 1700000900.0, 1700000900.0, 1, '/home/rockad/projects/hx', 'Child', 0, 0),
+                    ('hermes-arch', 'local', NULL, 1700000950.0, 1700000950.0, 1, '/home/rockad/projects/hx', 'Archived', 1, 0),
+                    ('hermes-hid', 'local', NULL, 1700000960.0, 1700000960.0, 1, '/home/rockad/projects/hx', 'Hidden', 0, 1);",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let local = load_hermes_conversations_from_db(&db_path, ScopeArg::Local, "hx", 10);
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].harness, AgentHarness::Hermes);
+        assert_eq!(local[0].conversation_id, "hermes-hx-1");
+        assert_eq!(local[0].title, "Fix tmux bindings");
+        assert_eq!(local[0].project, "hx");
+        assert_eq!(local[0].step_count, 4);
+        assert_eq!(local[0].last_modified_epoch, 1700000200);
+
+        let global = load_hermes_conversations_from_db(&db_path, ScopeArg::Global, "hx", 10);
+        assert_eq!(global.len(), 2);
+        assert_eq!(global[0].conversation_id, "hermes-other-1");
+        assert_eq!(global[0].title, "Untitled Session");
+
+        assert_eq!(
+            latest_hermes_session_id_in_db(&db_path, "hx").as_deref(),
+            Some("hermes-hx-1")
+        );
+
+        sync_hermes_title_in_db(&db_path, "hermes-hx-1", "Custom Renamed Tab");
+        let after_sync = load_hermes_conversations_from_db(&db_path, ScopeArg::Local, "hx", 10);
+        assert_eq!(after_sync[0].title, "Custom Renamed Tab");
     }
 }

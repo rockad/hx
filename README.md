@@ -4,7 +4,7 @@
 
 **`hx`** is a high-performance terminal cockpit and multi-harness multiplexer for AI coding agents inside `tmux`.
 
-It combines high-ergonomic spatial workflow tooling (top tab strip, two-pane switcher, command palette, live transcript previews, git worktree isolation, protected mouse tab closing, and vertical IDE sidebar) with first-class multi-harness execution across the premier AI coding agents (Claude Code, Google Antigravity, OpenCode, Codex, and terminal shells) — built in native Rust for sub-millisecond cold starts and zero runtime dependencies.
+It combines high-ergonomic spatial workflow tooling (top tab strip, two-pane switcher, command palette, live transcript previews, git worktree isolation, protected mouse tab closing, and vertical IDE sidebar) with first-class multi-harness execution across the premier AI coding agents (Claude Code, Google Antigravity, OpenCode, Codex, Hermes Agent, and terminal shells) — built in native Rust for sub-millisecond cold starts and zero runtime dependencies.
 
 ---
 
@@ -16,6 +16,7 @@ It combines high-ergonomic spatial workflow tooling (top tab strip, two-pane swi
 - **Claude Code (`claude`)** (`󰊠`): `Ctrl+Space c` / `с`
 - **OpenCode (`opencode`)** (`󰘐`): `Ctrl+Space o` / `щ`
 - **Codex (`codex`)** (`󱚣`): `hx new -H codex` / Command Palette
+- **Hermes Agent (`hermes`)** (`☤`): `Ctrl+Space e` / `у`
 - **Plain Terminal (`term`)** (``): `Ctrl+Space t` / `е`
 - **Custom Pluggable Harnesses**: Configured in `~/.config/hx/config.toml` (`[harnesses.<name>]`) or modular `~/.config/hx/harnesses/*.toml` files with custom binary, icon, hotkey, cyrillic hotkey, args, and environment variables.
 
@@ -25,7 +26,7 @@ It combines high-ergonomic spatial workflow tooling (top tab strip, two-pane swi
 
 - **Sub-Millisecond Cold-Start (< 1 ms):** Written in Rust with Ratatui and bundled C-SQLite. Modals launch in ~700 µs inside `tmux display-popup`.
 - **Zero External CLI Dependencies:** Bundled SQLite (`rusqlite`), streaming NDJSON parser (`serde_json`), and built-in fuzzy matching (`nucleo-matcher`). Does not require `fzf`, `jq`, or external `sqlite3`.
-- **First-Class Multi-Harness Ergonomics:** Launch and switch between Antigravity, Claude Code, OpenCode, Codex, and terminal shells inside a single unified session with dedicated icons in the tab strip.
+- **First-Class Multi-Harness Ergonomics:** Launch and switch between Antigravity, Claude Code, OpenCode, Codex, Hermes Agent, and terminal shells inside a single unified session with dedicated icons in the tab strip.
 - **Pluggable Harness Architecture:** Define custom AI harnesses with custom hotkeys and environment overrides in `~/.config/hx/harnesses/*.toml`.
 - **Top Tab Strip with Dynamic Harness Icons:** Visual status strip positioned at the top of the terminal (`status-position top`) styled in `#282a3a` warm dark grey with crisp rectangular highlighted active tabs, breathing spacer, live harness icons (`󰚩`, `󰊠`, `󰘐`, `󱚣`, ``), and status badges (`󰢹`, `󰛌`, `󰂞`, `󰅖`).
 - **Protected Mouse Tab Ergonomics:** Left-click tabs to switch, drag tabs with mouse to silently reorder, click `󰅖` or middle-click to close (with an automatic confirmation guard protecting the last tab from closing the session), and right-click for a native context menu.
@@ -52,6 +53,7 @@ It combines high-ergonomic spatial workflow tooling (top tab strip, two-pane swi
 | **New Antigravity Tab** | `Ctrl+Space n` / `N` / `т` / `Т` | `➕ New Tab (Antigravity)` |
 | **New Claude Code Tab** | `Ctrl+Space c` / `C` / `с` / `С` | `➕ New Tab (Claude Code)` |
 | **New OpenCode Tab** | `Ctrl+Space o` / `O` / `щ` / `Щ` | `➕ New Tab (OpenCode)` |
+| **New Hermes Agent Tab** | `Ctrl+Space e` / `E` / `у` / `У` | `➕ New Hermes Agent Session` |
 | **New Plain Terminal Tab** | `Ctrl+Space t` / `T` / `е` / `Е` | `💻 New Plain Terminal Tab` |
 | **Switch to Main Terminal** | `Ctrl+Space m` / `M` / `ь` / `Ь` | `🖥️ Switch to Main Terminal (main)` |
 | **New Worktree Tab** | `Ctrl+Space w` / `W` / `ц` / `Ц` | `📁 New Worktree Tab (Branch)` |

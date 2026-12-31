@@ -5,6 +5,123 @@ use std::path::PathBuf;
 
 pub struct TmuxProfile;
 
+#[derive(Clone, Copy)]
+struct LiveHarnessSpec {
+    id: &'static str,
+    icon: &'static str,
+    cmd_pattern: &'static str,
+    title_pattern: &'static str,
+}
+
+const LIVE_HARNESS_SPECS: &[LiveHarnessSpec] = &[
+    LiveHarnessSpec {
+        id: "agy",
+        icon: "󰚩",
+        cmd_pattern: "^(agy|antigravity)$",
+        title_pattern: "antigravity",
+    },
+    LiveHarnessSpec {
+        id: "claude",
+        icon: "󰊠",
+        cmd_pattern: "^claude",
+        title_pattern: "claude|^✳ ",
+    },
+    LiveHarnessSpec {
+        id: "opencode",
+        icon: "󰘐",
+        cmd_pattern: "^opencode",
+        title_pattern: "opencode",
+    },
+    LiveHarnessSpec {
+        id: "codex",
+        icon: "󱚣",
+        cmd_pattern: "^codex",
+        title_pattern: "codex",
+    },
+    LiveHarnessSpec {
+        id: "hermes",
+        icon: "☤",
+        cmd_pattern: "^hermes",
+        title_pattern: "hermes|☤",
+    },
+];
+
+fn build_live_harness_expr(config: &Config, icon_mode: bool) -> String {
+    let mut custom_entries: Vec<(&str, &str, &str)> = config
+        .harnesses
+        .iter()
+        .filter(|(name, _)| !LIVE_HARNESS_SPECS.iter().any(|s| s.id == name.as_str()))
+        .map(|(name, h)| {
+            let cmd = h
+                .command
+                .as_deref()
+                .unwrap_or(name.as_str())
+                .rsplit('/')
+                .next()
+                .unwrap_or(name.as_str());
+            let icon = h.icon.as_deref().unwrap_or("󰘑");
+            (name.as_str(), cmd, icon)
+        })
+        .collect();
+    custom_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut expr = if icon_mode {
+        "".to_string()
+    } else {
+        "#{?#{@harness},#{@harness},#{?#{@active_harness},#{@active_harness},#{pane_current_command}}}".to_string()
+    };
+
+    // 4. Fallback to @harness (custom, then built-ins)
+    for &(name, _, icon) in custom_entries.iter().rev() {
+        let val = if icon_mode { icon } else { name };
+        expr = format!("#{{?#{{==:#{{E:@harness}},{name}}},{val},{expr}}}");
+    }
+    for spec in LIVE_HARNESS_SPECS.iter().rev() {
+        let val = if icon_mode { spec.icon } else { spec.id };
+        expr = format!("#{{?#{{==:#{{E:@harness}},{}}},{val},{expr}}}", spec.id);
+    }
+
+    // 3. Wrapper/runtime pane_title fallback (e.g. Hermes running under python3)
+    for spec in LIVE_HARNESS_SPECS.iter().rev() {
+        let val = if icon_mode { spec.icon } else { spec.id };
+        expr = format!(
+            "#{{?#{{m/ri:{},#{{pane_title}}}},{val},{expr}}}",
+            spec.title_pattern
+        );
+    }
+
+    // 2. Live shell check overrides stale pane_title / @harness on exit
+    let shell_val = if icon_mode { "" } else { "term" };
+    expr = format!(
+        "#{{?#{{m/ri:^-?(zsh|bash|sh|fish|dash|ash|ksh|tcsh|csh|nu|pwsh|login)$,#{{pane_current_command}}}},{shell_val},{expr}}}"
+    );
+
+    // 1. Live foreground pane_current_command check (custom, then built-ins)
+    for &(name, cmd, icon) in custom_entries.iter().rev() {
+        let val = if icon_mode { icon } else { name };
+        expr = format!("#{{?#{{==:#{{pane_current_command}},{cmd}}},{val},{expr}}}");
+    }
+    for spec in LIVE_HARNESS_SPECS.iter().rev() {
+        let val = if icon_mode { spec.icon } else { spec.id };
+        expr = format!(
+            "#{{?#{{m/ri:{},#{{pane_current_command}}}},{val},{expr}}}",
+            spec.cmd_pattern
+        );
+    }
+
+    expr
+}
+
+/// Build a dynamic tmux format expression that resolves the live icon for the foreground harness or shell.
+pub fn build_live_harness_icon_expr(config: &Config) -> String {
+    build_live_harness_expr(config, true)
+}
+
+/// Build a dynamic tmux format expression that resolves the live label for the foreground harness or shell.
+pub fn build_live_harness_label_expr(config: &Config) -> String {
+    build_live_harness_expr(config, false)
+}
+
 impl TmuxProfile {
     pub fn generate(config: &Config, session_name: &str) -> Result<PathBuf> {
         let conf_path = std::env::temp_dir().join(format!("hx-{}.conf", session_name));
@@ -88,6 +205,9 @@ impl TmuxProfile {
             }
         }
 
+        let live_icon = build_live_harness_icon_expr(config);
+        let live_label = build_live_harness_label_expr(config);
+
         // Bottom pane-border statusline (default: bottom to host project, time, git, and path)
         let border_status = config
             .theme
@@ -96,7 +216,9 @@ impl TmuxProfile {
             .unwrap_or("bottom");
         lines.push(format!("set -g pane-border-status {}", border_status));
         if border_status != "off" {
-            lines.push("set -g pane-border-format \"#{?pane_active,#[fg=colour73]#[bold],#[fg=colour244]} #{?#{@harness},#{@harness},#{?#{@active_harness},#{@active_harness},#{pane_current_command}}} #[default]· #[fg=colour250]#{?#{@hx_project},#{@hx_project},#{?#{@ax_project},#{@ax_project},#{?#{@agymux_project},#{@agymux_project},#S}}}#[default]#(hx git-status \\\"#{pane_current_path}\\\") · #[fg=colour244]#{pane_current_path}#[default] #[align=right] #[fg=colour244]%H:%M · %Y-%m-%d #[default]\"".to_string());
+            lines.push(format!(
+                "set -g pane-border-format \"#{{?pane_active,#[fg=colour73]#[bold],#[fg=colour244]}} {live_icon} {live_label} #[default]· #[fg=colour250]#{{?#{{@hx_project}},#{{@hx_project}},#{{?#{{@ax_project}},#{{@ax_project}},#{{?#{{@agymux_project}},#{{@agymux_project}},#S}}}}}}#[default]#(hx git-status \\\"#{{pane_current_path}}\\\") · #[fg=colour244]#{{pane_current_path}}#[default] #[align=right] #[fg=colour244]%H:%M · %Y-%m-%d #[default]\""
+            ));
         }
 
         // Style statusline messages so notifications/alerts are visible without obstructing
@@ -141,26 +263,8 @@ impl TmuxProfile {
         let tab_width = config.theme.tabs.standard_width;
         let title_token = format!("#{{={}:window_name}}", tab_width);
 
-        let mut icon_cases = vec![
-            ("claude", "󰊠"),
-            ("opencode", "󰘐"),
-            ("codex", "󱚣"),
-            ("term", ""),
-        ];
-        for (name, h) in &config.harnesses {
-            if let Some(ref ic) = h.icon {
-                if !icon_cases.iter().any(|(k, _)| k == name) {
-                    icon_cases.push((name.as_str(), ic.as_str()));
-                }
-            }
-        }
-        let mut harness_icon = "󰚩".to_string();
-        for (name, ic) in icon_cases.into_iter().rev() {
-            harness_icon = format!("#{{?#{{==:#{{E:@harness}},{name}}},{ic},{harness_icon}}}");
-        }
-
         let default_window_format = format!(
-            "#{{?#{{@external_sync}},#[fg=colour39]#[bg=colour237]#[bold] #I #{{?#{{||:#{{window_bell_flag}},#{{@alert}}}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour39]#[bg=colour237],}}#{{?#{{@remote_control}},󰢹 ,󰛌 }}{title_token}{close_suffix}#[default],#[fg=colour250]#[bg=colour237] #I #{{?#{{||:#{{window_bell_flag}},#{{@alert}}}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour250]#[bg=colour237],}}#{{?#{{@remote_control}},#[fg=colour75]󰢹 #[fg=colour250],}}{title_token}{close_suffix_dim}#[default]}}"
+            "#{{?#{{@external_sync}},#[fg=colour39]#[bg=colour237]#[bold] #I #{{?#{{||:#{{window_bell_flag}},#{{@alert}}}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour39]#[bg=colour237],#{{?#{{@remote_control}},󰢹 ,󰛌 }}}}{title_token}{close_suffix}#[default],#[fg=colour250]#[bg=colour237] #I #{{?#{{||:#{{window_bell_flag}},#{{@alert}}}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour250]#[bg=colour237],#{{?#{{@remote_control}},#[fg=colour75]󰢹 #[fg=colour250],{live_icon} }}}}{title_token}{close_suffix_dim}#[default]}}"
         );
         let window_format = config
             .theme
@@ -174,7 +278,7 @@ impl TmuxProfile {
 
         // Active window format: focused tab using muted teal accent (colour73) with dark ink text
         let default_active_window_format = format!(
-            "#[fg=colour234]#[bg=colour73]#[bold] #I #{{?#{{@remote_control}},#[fg=colour234]󰢹 #[fg=colour234],}}{title_token}{close_suffix}#[default]"
+            "#[fg=colour234]#[bg=colour73]#[bold] #I #{{?#{{@remote_control}},#[fg=colour234]󰢹 #[fg=colour234],{live_icon} }}{title_token}{close_suffix}#[default]"
         );
         let active_window_format = config
             .theme
@@ -211,6 +315,8 @@ impl TmuxProfile {
         lines.push("bind C new-window -n \"+ new\" \"hx run -H claude\"".to_string());
         lines.push("bind o new-window -n \"+ new\" \"hx run -H opencode\"".to_string());
         lines.push("bind O new-window -n \"+ new\" \"hx run -H opencode\"".to_string());
+        lines.push("bind e new-window -n \"+ new\" \"hx run -H hermes\"".to_string());
+        lines.push("bind E new-window -n \"+ new\" \"hx run -H hermes\"".to_string());
         lines.push("bind t new-window -n \"term\" \"hx run -H term\"".to_string());
         lines.push("bind T new-window -n \"term\" \"hx run -H term\"".to_string());
 
@@ -291,6 +397,8 @@ impl TmuxProfile {
             lines.push("bind С new-window -n \"+ new\" \"hx run -H claude\"".to_string());
             lines.push("bind щ new-window -n \"+ new\" \"hx run -H opencode\"".to_string());
             lines.push("bind Щ new-window -n \"+ new\" \"hx run -H opencode\"".to_string());
+            lines.push("bind у new-window -n \"+ new\" \"hx run -H hermes\"".to_string());
+            lines.push("bind У new-window -n \"+ new\" \"hx run -H hermes\"".to_string());
             lines.push("bind е new-window -n \"term\" \"hx run -H term\"".to_string());
             lines.push("bind Е new-window -n \"term\" \"hx run -H term\"".to_string());
 
@@ -451,19 +559,27 @@ mod tests {
         ));
         assert!(!content.contains("client-detached"));
         assert!(!content.contains("window-unlinked"));
-        let expected_win_fmt = "setw -g window-status-format \"#{?#{@external_sync},#[fg=colour39]#[bg=colour237]#[bold] #I #{?#{||:#{window_bell_flag},#{@alert}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour39]#[bg=colour237],}#{?#{@remote_control},󰢹 ,󰛌 }#{=22:window_name}#[range=user|close:#{window_id}] 󰅖#[norange] #[default],#[fg=colour250]#[bg=colour237] #I #{?#{||:#{window_bell_flag},#{@alert}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour250]#[bg=colour237],}#{?#{@remote_control},#[fg=colour75]󰢹 #[fg=colour250],}#{=22:window_name}#[range=user|close:#{window_id}] #[fg=colour244]󰅖#[fg=colour250]#[norange] #[default]}\"";
-        let expected_current_fmt = "setw -g window-status-current-format \"#[fg=colour234]#[bg=colour73]#[bold] #I #{?#{@remote_control},#[fg=colour234]󰢹 #[fg=colour234],}#{=22:window_name}#[range=user|close:#{window_id}] 󰅖#[norange] #[default]\"";
+        let live_icon = build_live_harness_icon_expr(&config);
+        let live_label = build_live_harness_label_expr(&config);
+        let expected_win_fmt = format!(
+            "setw -g window-status-format \"#{{?#{{@external_sync}},#[fg=colour39]#[bg=colour237]#[bold] #I #{{?#{{||:#{{window_bell_flag}},#{{@alert}}}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour39]#[bg=colour237],#{{?#{{@remote_control}},󰢹 ,󰛌 }}}}#{{=22:window_name}}#[range=user|close:#{{window_id}}] 󰅖#[norange] #[default],#[fg=colour250]#[bg=colour237] #I #{{?#{{||:#{{window_bell_flag}},#{{@alert}}}},#[fg=colour220]#[bg=colour237]󰂞 #[fg=colour250]#[bg=colour237],#{{?#{{@remote_control}},#[fg=colour75]󰢹 #[fg=colour250],{live_icon} }}}}#{{=22:window_name}}#[range=user|close:#{{window_id}}] #[fg=colour244]󰅖#[fg=colour250]#[norange] #[default]}}\""
+        );
+        let expected_current_fmt = format!(
+            "setw -g window-status-current-format \"#[fg=colour234]#[bg=colour73]#[bold] #I #{{?#{{@remote_control}},#[fg=colour234]󰢹 #[fg=colour234],{live_icon} }}#{{=22:window_name}}#[range=user|close:#{{window_id}}] 󰅖#[norange] #[default]\""
+        );
         let actual_win_fmt = content
             .lines()
             .find(|l| l.starts_with("setw -g window-status-format "))
             .unwrap();
         assert_eq!(actual_win_fmt, expected_win_fmt);
-        assert!(content.contains(expected_current_fmt));
+        assert!(content.contains(&expected_current_fmt));
         assert!(content.contains("set -g status-left \"#{?#{client_prefix},#[fg=black]#[bg=brightred]#[bold] 󰘳 PREFIX #[default] ,}\""));
         assert!(content.contains("set -g status-position top"));
         assert!(content.contains("set -g pane-border-status bottom"));
         assert!(content.contains("set -g status-right \"\""));
-        assert!(content.contains("set -g pane-border-format \"#{?pane_active,#[fg=colour73]#[bold],#[fg=colour244]} #{?#{@harness},#{@harness},#{?#{@active_harness},#{@active_harness},#{pane_current_command}}} #[default]· #[fg=colour250]#{?#{@hx_project},#{@hx_project},#{?#{@ax_project},#{@ax_project},#{?#{@agymux_project},#{@agymux_project},#S}}}#[default]#(hx git-status \\\"#{pane_current_path}\\\") · #[fg=colour244]#{pane_current_path}#[default] #[align=right] #[fg=colour244]%H:%M · %Y-%m-%d #[default]\""));
+        assert!(content.contains(&format!(
+            "set -g pane-border-format \"#{{?pane_active,#[fg=colour73]#[bold],#[fg=colour244]}} {live_icon} {live_label} #[default]· #[fg=colour250]#{{?#{{@hx_project}},#{{@hx_project}},#{{?#{{@ax_project}},#{{@ax_project}},#{{?#{{@agymux_project}},#{{@agymux_project}},#S}}}}}}#[default]#(hx git-status \\\"#{{pane_current_path}}\\\") · #[fg=colour244]#{{pane_current_path}}#[default] #[align=right] #[fg=colour244]%H:%M · %Y-%m-%d #[default]\""
+        )));
         assert!(content.contains("bind J display-popup -E -w 75% -h 55% \"hx join\""));
         assert!(content.contains("bind j display-popup -E -w 75% -h 55% \"hx join\""));
         assert!(content.contains("bind U run-shell \"tmux break-pane -d\""));
@@ -509,6 +625,8 @@ mod tests {
         assert!(content.contains("bind Right next-window"));
         assert!(content.contains("bind o new-window -n \"+ new\" \"hx run -H opencode\""));
         assert!(content.contains("bind O new-window -n \"+ new\" \"hx run -H opencode\""));
+        assert!(content.contains("bind e new-window -n \"+ new\" \"hx run -H hermes\""));
+        assert!(content.contains("bind E new-window -n \"+ new\" \"hx run -H hermes\""));
         assert!(content.contains("bind x if-shell -F '#{>:#{session_windows},1}' { kill-window } { confirm-before -p \"Close final tab #W? (y/n)\" kill-window }"));
         assert!(content.contains("bind X if-shell -F '#{>:#{session_windows},1}' { kill-window } { confirm-before -p \"Close final tab #W? (y/n)\" kill-window }"));
         assert!(content.contains("bind q if-shell -F '#{>:#{session_windows},1}' { kill-window } { confirm-before -p \"Close final tab #W? (y/n)\" kill-window }"));
@@ -540,6 +658,8 @@ mod tests {
         assert!(content.contains("bind Т new-window -n \"+ new\" \"hx run -H agy\""));
         assert!(content.contains("bind щ new-window -n \"+ new\" \"hx run -H opencode\""));
         assert!(content.contains("bind Щ new-window -n \"+ new\" \"hx run -H opencode\""));
+        assert!(content.contains("bind у new-window -n \"+ new\" \"hx run -H hermes\""));
+        assert!(content.contains("bind У new-window -n \"+ new\" \"hx run -H hermes\""));
         assert!(content.contains("bind е new-window -n \"term\" \"hx run -H term\""));
         assert!(content.contains("bind Е new-window -n \"term\" \"hx run -H term\""));
         assert!(content.contains("bind ч if-shell -F '#{>:#{session_windows},1}' { kill-window } { confirm-before -p \"Close final tab #W? (y/n)\" kill-window }"));
@@ -712,5 +832,72 @@ mod tests {
 
         assert!(content.contains("set -ga terminal-overrides \",xterm*:XT\""));
         assert!(content.contains("set -ga terminal-overrides \"screen*:title\""));
+    }
+
+    #[test]
+    fn test_live_harness_icon_precedence_and_status_replacement() {
+        let mut config = Config::default();
+        config.harnesses.insert(
+            "aider".to_string(),
+            crate::config::CustomHarnessConfig {
+                command: Some("/usr/local/bin/aider".to_string()),
+                display_name: Some("Aider".to_string()),
+                icon: Some("󱙺".to_string()),
+                hotkey: None,
+                cyrillic_hotkey: None,
+                args: vec![],
+                env: std::collections::HashMap::new(),
+            },
+        );
+
+        let icon_expr = build_live_harness_icon_expr(&config);
+        let label_expr = build_live_harness_label_expr(&config);
+
+        // Precedence: live pane_current_command < shell < pane_title < @harness < default 
+        let cmd_agy_pos = icon_expr
+            .find("#{m/ri:^(agy|antigravity)$,#{pane_current_command}}")
+            .unwrap();
+        let cmd_claude_pos = icon_expr
+            .find("#{m/ri:^claude,#{pane_current_command}}")
+            .unwrap();
+        let cmd_custom_pos = icon_expr
+            .find("#{==:#{pane_current_command},aider}")
+            .unwrap();
+        let shell_pos = icon_expr
+            .find("#{m/ri:^-?(zsh|bash|sh|fish|dash|ash|ksh|tcsh|csh|nu|pwsh|login)$,#{pane_current_command}}")
+            .unwrap();
+        let title_hermes_pos = icon_expr.find("#{m/ri:hermes|☤,#{pane_title}}").unwrap();
+        let harness_agy_pos = icon_expr.find("#{==:#{E:@harness},agy}").unwrap();
+
+        assert!(cmd_agy_pos < shell_pos);
+        assert!(cmd_claude_pos < shell_pos);
+        assert!(cmd_custom_pos < shell_pos);
+        assert!(shell_pos < title_hermes_pos);
+        assert!(title_hermes_pos < harness_agy_pos);
+        assert!(icon_expr.contains('󰚩'));
+        assert!(icon_expr.contains('󰊠'));
+        assert!(icon_expr.contains(''));
+        assert!(icon_expr.contains('☤'));
+        assert!(icon_expr.contains('󱙺'));
+        assert!(label_expr.contains("aider"));
+        assert!(label_expr.contains("term"));
+
+        let rendered = TmuxProfile::render_content(&config);
+        let active_line = rendered
+            .lines()
+            .find(|l| l.starts_with("setw -g window-status-current-format "))
+            .unwrap();
+        assert!(active_line.contains(&format!("󰢹 #[fg=colour234],{icon_expr} }}")));
+
+        let inactive_line = rendered
+            .lines()
+            .find(|l| l.starts_with("setw -g window-status-format "))
+            .unwrap();
+        assert!(inactive_line.contains(&format!(
+            "#{{?#{{@remote_control}},#[fg=colour75]󰢹 #[fg=colour250],{icon_expr} }}"
+        )));
+        assert!(
+            inactive_line.contains("󰂞 #[fg=colour39]#[bg=colour237],#{?#{@remote_control},󰢹 ,󰛌 }")
+        );
     }
 }
