@@ -1,8 +1,17 @@
+## [0.10.0] - 2026-12-31
+
+### 🚀 Features
+
+- *(hook)* Support Hermes Agent turn hooks
 ## [0.9.0] - 2026-12-31
 
 ### 🚀 Features
 
 - *(harness)* Add first-class Hermes Agent support and dynamic live tab icons
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.9.0
 ## [0.8.8] - 2026-11-16
 
 ### 🐛 Bug Fixes
