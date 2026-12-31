@@ -1,9 +1,18 @@
+## [0.9.0] - 2026-12-31
+
+### 🚀 Features
+
+- *(harness)* Add first-class Hermes Agent support and dynamic live tab icons
 ## [0.8.8] - 2026-11-16
 
 ### 🐛 Bug Fixes
 
 - *(tmux)* Ensure bell alert icon only is colored without background inversion
 - *(session)* Prevent session clobber, restore panes, preserve snapshots
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Bump version to 0.8.8
 ## [0.8.7] - 2026-11-12
 
 ### 🚀 Features
