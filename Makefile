@@ -105,7 +105,9 @@ changelog:
 
 bump:
 	@echo "Current version: $(VERSION)"
-	@read -p "Enter new version (e.g. 0.8.6): " new_version; \
+	@suggested=$$(git cliff --bumped-version 2>/dev/null | sed "s/^v//"); \
+	read -p "New version [$$suggested]: " new_version; new_version=$${new_version:-$$suggested}; \
+	test -n "$$new_version" || { echo "Error: no version given"; exit 1; }; \
 	sed -i.bak "s/^version = \".*\"/version = \"$$new_version\"/" Cargo.toml && rm -f Cargo.toml.bak; \
 	cargo check >/dev/null 2>&1; \
 	echo "Bumped version to $$new_version"
